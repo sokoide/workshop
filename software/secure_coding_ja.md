@@ -2,7 +2,7 @@
 
 > **⏱️ 所要時間**: 全 BP で約 60 分（各 BP は単独でも読めます）
 > **🎯 レベル**: Intermediate
-> **💻 環境**: Go 1.22+、OS 不問
+> **💻 環境**: Go 1.24+、OS 不問
 
 日々のコーディングで作り込みやすい脆弱性と、それを防ぐための習慣を学びます。XSS や CSRF といった Web レベルの攻撃（`infra/web_security_ja.md` 参照）とは別に、**アプリケーション内部の実装** に潜むリスクを取り上げます。
 
@@ -206,75 +206,54 @@ Blocklist (拒否リスト) 方式: ❌ 非推奨
 
 ### 悪い例
 
-```go
-func GetAvatar(w http.ResponseWriter, r *http.Request) {
-    username := r.URL.Query().Get("user")
-
-    // ❌ ユーザー入力をそのままパスに結合
-    path := filepath.Join("/var/avatars", username)
-    http.ServeFile(w, r, path)
-}
-```
-
-**攻撃例:**
-
-```text
-リクエスト: GET /avatar?user=../../../etc/passwd
-展開後: /var/avatars/../../../etc/passwd
-解決後: /etc/passwd → システムファイルが読み取られる！
-```
+入力を `filepath.Join(baseDir, username)` で連結し、そのパスを `http.ServeFile` に渡す実装では、開くファイルを配信ディレクトリに制限できません。`filepath.Join` は結合後のパスを正規化します。
 
 ### 改善例
 
+起動時に `os.OpenRoot("/var/avatars")` で配信ディレクトリを開きます。失敗時は起動を中止し、成功時は `avatarHandler(root)` をルーターに登録します。サーバー終了時に `root.Close()` を呼びます。この抜粋は `net/http` と `os` を使います。
+
 ```go
-func GetAvatar(w http.ResponseWriter, r *http.Request) {
-    username := r.URL.Query().Get("user")
+func avatarHandler(root *os.Root) http.HandlerFunc {
+    return func(w http.ResponseWriter, r *http.Request) {
+        username := r.URL.Query().Get("user")
+        if !isValidUsername(username) {
+            http.Error(w, "invalid username", http.StatusBadRequest)
+            return
+        }
 
-    // ✅ 1. 入力を検証 (英数字のみ許可)
-    if !isValidUsername(username) {
-        http.Error(w, "invalid username", http.StatusBadRequest)
-        return
+        file, err := root.Open(username)
+        if err != nil {
+            http.NotFound(w, r)
+            return
+        }
+        defer file.Close()
+
+        info, err := file.Stat()
+        if err != nil || !info.Mode().IsRegular() {
+            http.NotFound(w, r)
+            return
+        }
+        http.ServeContent(w, r, username, info.ModTime(), file)
     }
-
-    // ✅ 2. パスを解決し、ベースディレクトリ内か確認
-    basePath := "/var/avatars"
-    fullPath := filepath.Join(basePath, username)
-    absPath, err := filepath.Abs(fullPath)
-    if err != nil {
-        http.Error(w, "invalid path", http.StatusBadRequest)
-        return
-    }
-
-    absBase, _ := filepath.Abs(basePath)
-    if !strings.HasPrefix(absPath, absBase+string(filepath.Separator)) {
-        http.Error(w, "access denied", http.StatusForbidden)
-        return
-    }
-
-    http.ServeFile(w, r, absPath)
 }
 
 func isValidUsername(s string) bool {
-    for _, r := range s {
-        if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '-' {
+    if len(s) == 0 || len(s) > 64 {
+        return false
+    }
+    for _, c := range s {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-') {
             return false
         }
     }
-    return len(s) > 0 && len(s) <= 64
+    return true
 }
 ```
 
-**なぜ filepath.Join だけでは不十分なのか？**
+`filepath.Join` や `filepath.Abs` はパス文字列を処理します。文字列の接頭辞を確認しても、シンボリックリンクの参照先は確認できません。`root.Open` はディレクトリ内に解決されるパスだけを開きます。`http.ServeContent` には開いたファイルを直接渡すので、配信時にパスを開き直す必要がありません。入力検証では、ユーザー名を ASCII 英数字・アンダースコア・ハイフンの 1〜64 バイトに制限します。ディレクトリには運用側が管理する通常ファイルを置きます。
 
-```text
-filepath.Join("/var/avatars", "../../../etc/passwd")
-  → /var/avatars/../../../etc/passwd
-  → filepath.Abs で解決
-  → /etc/passwd  ← ベースディレクトリの外！
-
-strings.HasPrefix で「解決後の絶対パスがベースディレクトリで始まるか」を
-確認することで、トラバーサルを防ぐ
-```
+[Go: Traversal-resistant file APIs](https://go.dev/blog/osroot)
 
 ---
 
@@ -759,10 +738,10 @@ func WithdrawDB(ctx context.Context, db *sql.DB, userID int, amount int) error {
    - <details><summary>解答</summary>ユーザー入力に SQL の特殊文字（シングルクォート等）が含まれている場合、意図しない SQL が実行されるためです。プレースホルダーを使用すると、パラメータはデータとして扱われ SQL 構文に影響しません。</details>
 
 2. **`filepath.Join` を使ってもパストラバーサルを防げないのはなぜですか？**
-   - <details><summary>解答</summary>`filepath.Join` はパスを正規化しますが、`..` を含む入力を解決した結果がベースディレクトリの外を指すことを防ぐ機能はないためです。解決後の絶対パスがベースディレクトリ配下か `strings.HasPrefix` で確認する必要があります。</details>
+   - <details><summary>解答</summary>パスの正規化とファイルを開く処理は別です。ディレクトリ外を指すシンボリックリンクも含め、実際に開く対象を配信ディレクトリ内に制限するには os.Root を使います。</details>
 
 3. **SHA-256 でパスワードをハッシュ化するのが不適切な理由は何ですか？**
-   - <details><summary>解答</summary>SHA-256 は高速に計算できるため、ブルートフォース攻撃（全パターンを試す攻撃）に対して脆弱です。またソルトを自分で管理する必要があります。bcrypt や argon2id は計算コストが高く調整可能で、ソルトも自動付与されます。</details>
+   - <details><summary>解答</summary>SHA-256 は高速なので、漏えいしたハッシュに対するパスワード推測を低コストで繰り返せます。bcrypt と Argon2id は計算コストを設定できます。Go の bcrypt.GenerateFromPassword はソルトを生成します。argon2.IDKey を直接使う場合は呼び出し側がランダムなソルトを生成し、パラメーターとともに保存します。</details>
 
 4. **`math/rand` と `crypto/rand` の使い分けを説明してください。**
    - <details><summary>解答</summary>`math/rand` は予測可能な擬似乱数を生成するため、テストデータやシミュレーション等のセキュリティに関係ない用途に使います。セッショントークンや CSRF トークン等、推測されては困る値には `crypto/rand` を使用します。</details>

@@ -116,7 +116,7 @@ E-commerce platforms use message queues to process orders asynchronously, ensuri
 ##### 1. Point-to-Point (Queue)
 
 - One producer, one consumer per message
-- Each message delivered exactly once
+- Each delivery goes to one worker. An unacknowledged message can be redelivered.
 - Work distribution across workers
 
 ##### 2. Publish-Subscribe (Topic)
@@ -135,25 +135,19 @@ E-commerce platforms use message queues to process orders asynchronously, ensuri
 
 #### Delivery Guarantees: The Reliability Spectrum
 
-> "Exactly-once delivery is the holy grail of messaging systems."
+Distinguish delivery attempts from business effects such as database updates. Even after processing succeeds, a worker can stop before acknowledging the message, causing redelivery.
 
 ##### At-Most-Once
 
-- Message may be lost
-- No retries on failure
-- Lowest latency
+- Delivery occurs at most once. A failure can lose the message.
 
 ##### At-Least-Once
 
-- Message delivered one or more times
-- Requires idempotent consumers
-- Most common in practice
+- Redelivery recovers unprocessed messages. The handler can run multiple times for the same message, so prevent duplicate business effects, for example by recording the event ID.
 
 ##### Exactly-Once
 
-- Message delivered exactly once
-- Requires transactional support
-- Highest complexity and overhead
+- Specify which effect must happen once. Kafka can commit writes to an output topic and input offsets in one transaction. Writing to an external database requires coordination with that database, for example by recording the event ID and applying the business update in one database transaction. [Apache Kafka design](https://kafka.apache.org/design/#message-delivery-semantics)
 
 ---
 

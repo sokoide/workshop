@@ -453,6 +453,8 @@ If 200 goroutines request the same uncached key simultaneously:
 - Only **one** hits the database
 - The other 199 wait for the shared result
 
+Only overlapping calls for the same key in the same `singleflight.Group` share a fetch. Separate processes fetch independently. With `DoChan`, each caller can stop waiting when its own context is canceled. The sample uses the initiating caller’s context for the backend fetch. If that context is canceled, the other callers can also receive the resulting error.
+
 ### Why It Matters
 
 #### Without Singleflight
@@ -465,7 +467,7 @@ If 200 goroutines request the same uncached key simultaneously:
 #### With Singleflight
 
 - One database query
-- Stable response times
+- Fewer concurrent backend requests during a burst for the same key
 - Graceful traffic spike handling
 
 ### Core Code (Excerpt)
@@ -641,10 +643,12 @@ flowchart TD
 ### Advantages
 
 - Cache consistency when every access uses the same synchronized wrapper
-- No stale reads after writes
+- In this sample, reads through the same wrapper see the updated value after a write completes
 - Simple mental model for data state
 
 ### Write-Through Trade-offs
+
+The sample uses an in-memory cache whose `Set` method does not return an error. With a remote cache, the database can commit while the cache update fails. Design invalidation or retry handling to prevent reuse of the old value. The wrapper’s mutex coordinates calls within that instance.
 
 - Slower write operations
 - Cache must be available

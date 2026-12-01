@@ -497,7 +497,7 @@ LOUDS:
 
 The reading method is simple: `110` for 2 children, `10` for 1 child, and `0` for 0 children. The shape of the tree is packed into this bit string, and character information is placed in a separate label array.
 
-In production implementations, auxiliary indices (superblocks/blocks) are added to allow `rank/select` queries in approximately `O(1)` time. The essence is not linear search, but **fast positional queries against a bit string**.
+In this example, the root's terminating `0` is at zero-based position 2, so `select0(1)` returns 2. The first two `1` bits represent the root's outgoing edges. The first leads to `a` at BFS index 1, and the second to `b` at BFS index 2. The root is at BFS index 0. `rank1(i)` counts `1` bits through position `i`, giving the child index for an edge bit. An auxiliary index speeds up these queries by avoiding a scan from the beginning of the bit vector.
 
 ### Benefits of LOUDS
 
@@ -616,69 +616,34 @@ func (bv *BitVector) Rank1(i int) int {
 - **Double Array**: Difficult to build, but extremely fast lookup and compact.
 - **LOUDS**: The hardest to build, but achieves near-theoretical memory limits.
 
-### Rough Estimate: How much difference for 1 million words?
+### Rough Estimate: A 6 Million Node Trie
 
-Let's estimate with some assumptions:
-
-- 1 million words.
-- 1-16 characters per word.
-- Average length is about 8.5 characters.
-- Characters represented as `byte`.
-- Assuming about 6 million Trie nodes after prefix sharing.
-- Pointer-based uses `map[byte]*trieNode` version.
-
-Total characters are approximately `1M x 8.5 = 8.5M`. With prefix sharing, we assume about 6 million nodes.
+Assume a byte-oriented trie with `N = 6 million` nodes including the root. Prefix sharing depends on the dictionary. Count the nodes in your dataset to estimate its size.
 
 #### Pointer-based Trie Breakdown
 
-- `trieNode` body: ~16 bytes per node.
-- `map` header: ~48 bytes per node.
-- Bucket area: Dozens to over 100 bytes per node.
-
-Roughly, for 6 million nodes:
-
-- Node bodies: `6M x 16B` = ~96 MB.
-- `map` headers: `6M x 48B` = ~288 MB.
-- Bucket area: ~400–900 MB.
-- Runtime costs like GC/fragmentation: Dozens to hundreds of MB.
-
-In total, it wouldn't be surprising if it reached **0.8 GB to 1.5 GB**.
+If this guide’s `trieNode` occupies 16 bytes on your target, the node bodies alone use `6 million × 16 = 96 MB`. Child map metadata, allocated capacity, and allocator overhead add to that. Map sizes depend on the Go version and number of children.
 
 #### LOUDS Trie Breakdown
 
-LOUDS holds the same structure with "Bit string + Label array + Auxiliary index."
+- The shape uses one `1` for each of the `N - 1` edges and one `0` for each of the `N` nodes, for `2N - 1` bits (about 1.5 MB).
+- Labels take one byte per incoming edge for each non-root node (about 6 MB).
+- End-of-word flags take one bit per node (about 0.75 MB).
 
-- LOUDS bit string: ~`2N` bits.
-- Label array: ~1 byte per node.
-- End-of-word flags: 1 bit per node.
-- Auxiliary arrays for `rank/select`: A few % to dozens of %.
-
-For `N = 6M`:
-
-- LOUDS bit string: ~12M bits = ~1.5 MB.
-- Label array: ~6M bytes = ~6 MB.
-- End flags: ~6M bits = ~0.75 MB.
-- Auxiliary index: ~1–5 MB.
-- Implementation overhead: A few MB.
-
-In total, it often fits within **10 MB to 20+ MB**.
+These three arrays total about 8.25 MB. An implementation also needs space for its `rank/select` index and allocated slice capacity. Here, one MB is one million bytes.
 
 #### Conclusion from Comparison
 
-For the same 1 million words, a `map`-based pointer Trie can be **GB-class**, whereas LOUDS can be **dozens of MB**. In terms of memory efficiency, there can be a **50x to 100x+ difference** because LOUDS avoids the overhead of managing millions of small objects.
+Individual nodes and packed arrays have different memory costs for the same dictionary. To choose a representation, measure peak build memory, retained memory, and lookup latency for hits and misses on the same dataset.
 
-Of course, this is because the conditions are "read-mostly and almost immutable." If frequent updates are needed, choosing based on memory alone is dangerous.
+### What to Count When Comparing Memory
 
-### Memory Comparison (Rough Estimate: 1M words / 6M nodes)
-
-| Item             | Pointer-based    | Radix Tree              | Double Array       | LOUDS (Succinct)     |
-| :--------------- | :--------------- | :---------------------- | :----------------- | :------------------- |
-| **Total Size**   | **0.8 - 1.5 GB** | **300 - 600 MB**        | **100 - 150 MB**   | **10 - 20 MB**       |
-| **Structure**    | Pointers / map   | Pointers / map (Merged) | Two integer arrays | Bit string (2n bits) |
-| **Management**   | Very High        | High                    | Low                | Extremely Low        |
-| **Search Speed** | Medium           | Medium-High             | **Extremely High** | Medium-High          |
-
-The essence of this difference is that while pointer-based or Radix implementations manage "nodes as objects," Double Array and LOUDS "flatten the structure into arrays or bit strings." LOUDS, in particular, achieves overwhelming memory savings by bringing management costs close to zero.
+| Representation | Main quantities to count                                 |
+| -------------- | -------------------------------------------------------- |
+| Pointer-based  | Node count and each node’s map capacity                  |
+| Radix tree     | Node count after path compression and edge label storage |
+| Double array   | Array length including empty slots and bytes per element |
+| LOUDS          | Shape bits, labels, terminal flags, and auxiliary index  |
 
 **Criteria for Practical Decision**
 

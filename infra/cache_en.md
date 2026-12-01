@@ -4,7 +4,7 @@
 > **🎯 Level**: Intermediate
 > **💻 Environment**: Linux (Podman), Go 1.25.6+
 
-In this workshop, you will build a "Real-time Game Leaderboard System" capable of handling millions of users using Redis's powerful data structure, **Sorted Sets (ZSET)**.
+Use Redis **Sorted Sets (ZSET)** to build a game leaderboard that adds points, lists the top players, and removes disqualified users.
 
 > **💡 Glossary**: Please refer to the [Sorted Set (ZSET)](glossary_en.md#cache) or [Sets](glossary_en.md#cache) in the [Glossary](glossary_en.md) for technical terms used in this workshop.
 
@@ -58,7 +58,7 @@ Traditionally, managing millions of users' ranks in an RDBMS (SQL) presents sign
 
 ### ✅ Redis Sorted Sets Solutions
 
-- **In-memory Sorting**: Maintains a sorted state in $O(\log N)$ time upon write, making reads instantaneous.
+- **Maintaining ranks**: With N members, incrementing a score takes O(log N). Reading the top M entries takes O(log N + M), so the number returned matters.
 - **Rich Command Set**: Native commands like "Get Top N" and "Get Rank of Member" are provided.
 
 ---
@@ -129,12 +129,14 @@ go run main.go -action add -user user3 -score 180
 
 ### STEP 2: Display Top Rankers (ZREVRANGE)
 
-Retrieve the top N members instantly.
+Retrieve the top three members in descending score order.
 
 ```bash
 go run main.go -action top -n 3
 # Expected output: user2(250), user3(180), user1(100)
 ```
+
+`ZREVRANGE` returns tied scores in reverse lexicographic order by member ID. If your product gives tied players the same rank, define that ranking rule in the application. [Redis ZREVRANGE](https://redis.io/docs/latest/commands/zrevrange/)
 
 ### Predict and Verify: Adding to the Same User
 
@@ -163,6 +165,8 @@ go run main.go -action top -n 3
 # Expected result: user2 disappears; user1(200) is first, user3(180) second.
 ```
 
+The sample reads three members from Redis, filters banned members, and renumbers the displayed ranks. It can return two results even when eligible members exist below third place. Returning the top three eligible members requires fetching more entries or maintaining a ZSET of eligible members.
+
 ---
 
 ## Clean Architecture Highlights
@@ -178,7 +182,7 @@ This configuration ensures that even if you change the storage from Redis to ano
 
 ## What you learned
 
-- How Sorted Sets (ZSET) deliver O(log N) ranked inserts and range queries
+- With N members and M returned entries, score increments take O(log N) and rank-range reads take O(log N + M)
 - How to model business rules (banned users) inside the UseCase layer, independent of the cache
 - How the Domain-defined `LeaderboardRepository` interface keeps Redis swappable
 - How to run and clean up a Redis container with Podman and verify connectivity

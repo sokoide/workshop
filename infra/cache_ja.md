@@ -4,7 +4,7 @@
 > **🎯 レベル**: Intermediate
 > **💻 環境**: Linux（Podman）、Go 1.25.6+
 
-この実習では、Redis の強力なデータ構造である **Sorted Sets (ZSET)** を使用して、数百万人のユーザーにも対応可能な「リアルタイム・ゲームランキングシステム」を構築します。
+この実習では、Redis の強力なデータ構造である **Sorted Sets (ZSET)** を使用して、スコアの加算、上位の取得、不正ユーザーの除外ができるゲームランキングを構築します。
 
 > **💡 用語集**: この実習で登場する[Sorted Set (ZSET)](glossary_ja.md#cache)や[Sets](glossary_ja.md#cache)などの専門用語は [用語集](glossary_ja.md) を参照してください。
 
@@ -58,7 +58,7 @@ sequenceDiagram
 
 ### ✅ Redis Sorted Sets の解決策
 
-- **インメモリ・ソート**: 書き込み時に $O(\log N)$ でソート済みの状態を維持するため、読み取りは一瞬。
+- **順位の維持**: メンバー数を N とすると、スコア加算は O(log N)。上位 M 件の取得は O(log N + M) で、返す件数に応じて処理が増えます。
 - **豊富なコマンド**: 「上位 N 名の取得」や「特定ユーザーの順位取得」が専用コマンドで提供されている。
 
 ---
@@ -129,12 +129,14 @@ go run main.go -action add -user user3 -score 180
 
 ### STEP 2: トップランカーの表示 (ZREVRANGE)
 
-上位 N 名を即座に取得します。
+上位 3 名をスコアの降順で取得します。
 
 ```bash
 go run main.go -action top -n 3
 # 期待される結果: user2(250), user3(180), user1(100)
 ```
+
+`ZREVRANGE` では、同点のメンバーを ID の逆辞書順で返します。同点を同順位にする要件がある場合は、その順位ルールをアプリケーション側で定義します。 [Redis ZREVRANGE](https://redis.io/docs/latest/commands/zrevrange/)
 
 ### 予測して確認: 同じユーザーへの加算
 
@@ -163,6 +165,8 @@ go run main.go -action top -n 3
 # 期待される結果: user2 が消え、user1(200) が 1 位、user3(180) が 2 位
 ```
 
+このサンプルは Redis から上位 3 件を取得した後に、Ban 済みメンバーを除外して表示順位を詰めます。そのため、4 位以下に表示可能なメンバーがいても 2 件だけ返る場合があります。常に表示可能な上位 3 件を返すには、取得範囲を追加するか、表示対象だけの ZSET を維持する設計が必要です。
+
 ---
 
 ## クリーンアーキテクチャのポイント
@@ -178,7 +182,7 @@ go run main.go -action top -n 3
 
 ## 学んだこと
 
-- Sorted Sets (ZSET) が O(log N) のランキング挿入と範囲クエリを実現する仕組み
+- メンバー数を N、取得件数を M としたとき、スコア加算は O(log N)、順位の範囲取得は O(log N + M) になること
 - ビジネスルール（Ban ユーザーの除外）を Usecase 層に、キャッシュから独立した形でモデル化する方法
 - Domain 層で定義した `LeaderboardRepository` インターフェースにより、Redis を交換可能に保つ方法
 - Podman で Redis コンテナを起動・片付けし、接続を検証する方法
