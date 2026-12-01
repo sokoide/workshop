@@ -2,7 +2,7 @@
 
 > **⏱️ Estimated Time**: Approx. 60 minutes (all best practices; each BP can also be read on its own)
 > **🎯 Level**: Intermediate
-> **💻 Environment**: Go 1.22+, any OS
+> **💻 Environment**: Go 1.24+, any OS
 
 Learn about vulnerabilities commonly introduced during everyday coding and the habits to prevent them. Unlike HTTP-level attacks covered in `infra/web_security_en.md` (XSS, CSRF, etc.), this guide focuses on risks hidden inside **application implementation**.
 
@@ -19,7 +19,7 @@ By the end of this guide, you can:
 
 ## Prerequisites
 
-- [ ] Go 1.22+ installed — verify with `go version`
+- [ ] Go 1.24+ installed — verify with `go version`
 - [ ] You can read Go code using `database/sql`, `net/http` handlers, and goroutines
 - [ ] No security background required — each best practice starts from its vulnerable code
 
@@ -206,74 +206,54 @@ Using user input in file paths can lead to unauthorized file access.
 
 ### Bad Example
 
-```go
-func GetAvatar(w http.ResponseWriter, r *http.Request) {
-    username := r.URL.Query().Get("user")
-
-    // ❌ User input directly concatenated into a file path
-    path := filepath.Join("/var/avatars", username)
-    http.ServeFile(w, r, path)
-}
-```
-
-**Attack example:**
-
-```text
-Request: GET /avatar?user=../../../etc/passwd
-Expanded: /var/avatars/../../../etc/passwd
-Resolved: /etc/passwd → System file is read!
-```
+Joining input with `filepath.Join(baseDir, username)` and passing that path to `http.ServeFile` does not confine the file open to the serving directory. `filepath.Join` cleans the combined path.
 
 ### Good Example
 
+At startup, open the serving directory with `os.OpenRoot("/var/avatars")`. Stop startup on error. On success, register `avatarHandler(root)` with the router and call `root.Close()` after server shutdown. This snippet uses `net/http` and `os`.
+
 ```go
-func GetAvatar(w http.ResponseWriter, r *http.Request) {
-    username := r.URL.Query().Get("user")
+func avatarHandler(root *os.Root) http.HandlerFunc {
+    return func(w http.ResponseWriter, r *http.Request) {
+        username := r.URL.Query().Get("user")
+        if !isValidUsername(username) {
+            http.Error(w, "invalid username", http.StatusBadRequest)
+            return
+        }
 
-    // ✅ 1. Validate input (alphanumeric only)
-    if !isValidUsername(username) {
-        http.Error(w, "invalid username", http.StatusBadRequest)
-        return
+        file, err := root.Open(username)
+        if err != nil {
+            http.NotFound(w, r)
+            return
+        }
+        defer file.Close()
+
+        info, err := file.Stat()
+        if err != nil || !info.Mode().IsRegular() {
+            http.NotFound(w, r)
+            return
+        }
+        http.ServeContent(w, r, username, info.ModTime(), file)
     }
-
-    // ✅ 2. Resolve path and verify it stays within the base directory
-    basePath := "/var/avatars"
-    fullPath := filepath.Join(basePath, username)
-    absPath, err := filepath.Abs(fullPath)
-    if err != nil {
-        http.Error(w, "invalid path", http.StatusBadRequest)
-        return
-    }
-
-    absBase, _ := filepath.Abs(basePath)
-    if !strings.HasPrefix(absPath, absBase+string(filepath.Separator)) {
-        http.Error(w, "access denied", http.StatusForbidden)
-        return
-    }
-
-    http.ServeFile(w, r, absPath)
 }
 
 func isValidUsername(s string) bool {
-    for _, r := range s {
-        if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '-' {
+    if len(s) == 0 || len(s) > 64 {
+        return false
+    }
+    for _, c := range s {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-') {
             return false
         }
     }
-    return len(s) > 0 && len(s) <= 64
+    return true
 }
 ```
 
-**Why `filepath.Join` alone is not enough:**
+`filepath.Join` and `filepath.Abs` operate on path strings. A prefix check cannot inspect a symlink target. `root.Open` only opens paths that resolve inside the directory. Passing the open file to `http.ServeContent` avoids reopening it by name. Input validation limits usernames to 1–64 ASCII letters, digits, underscores, or hyphens. Keep regular files managed by the operator in this directory.
 
-```text
-filepath.Join("/var/avatars", "../../../etc/passwd")
-  → /var/avatars/../../../etc/passwd
-  → filepath.Abs resolves it
-  → /etc/passwd  ← Outside the base directory!
-
-Use strings.HasPrefix to verify the resolved absolute path starts with the base directory
-```
+[Go: Traversal-resistant file APIs](https://go.dev/blog/osroot)
 
 ---
 
@@ -758,10 +738,10 @@ func WithdrawDB(ctx context.Context, db *sql.DB, userID int, amount int) error {
    - <details><summary>Answer</summary>If user input contains SQL special characters (such as single quotes), unintended SQL can be executed. Placeholders treat parameters as data, preventing them from affecting SQL syntax.</details>
 
 2. **Why can't `filepath.Join` alone prevent path traversal?**
-   - <details><summary>Answer</summary>`filepath.Join` normalizes paths but does not prevent the resolved path from pointing outside the base directory when `..` is included. You must verify the resolved absolute path starts with the base directory using `strings.HasPrefix`.</details>
+   - <details><summary>Answer</summary>Path normalization and opening a file are separate operations. Use os.Root to confine the file open to the serving directory, including when a path contains symlinks.</details>
 
 3. **Why is SHA-256 unsuitable for password hashing?**
-   - <details><summary>Answer</summary>SHA-256 is fast to compute, making it vulnerable to brute-force attacks. It also requires manual salt management. bcrypt and argon2id have adjustable computational cost and apply salts automatically.</details>
+   - <details><summary>Answer</summary>SHA-256 is fast, so each password guess against a leaked hash is cheap. bcrypt and Argon2id have configurable cost. Go’s bcrypt.GenerateFromPassword generates a salt. Callers using argon2.IDKey directly must generate a random salt and store it with the parameters.</details>
 
 4. **Explain when to use `math/rand` vs `crypto/rand`.**
    - <details><summary>Answer</summary>Use `math/rand` for test data and simulations where predictability is fine. Use `crypto/rand` for session tokens, CSRF tokens, and any value that must be unguessable.</details>

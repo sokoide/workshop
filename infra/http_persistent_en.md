@@ -297,7 +297,6 @@ curl -v -H "Connection: close" http://localhost:8080/ http://localhost:8080/
 - **With Keep-Alive (Default)**:
   1. **curl Logs**: Check the second request's log for the connection-reuse message: `Re-using existing connection! (#0) with host localhost` on older curl, or `Reusing existing http: connection with host localhost` on curl 8.10+. This confirms the TCP connection is reused.
   2. **Socket Status (ss command)**: In another terminal, verify that there is **only one** connection to `:8080`. The commands below are the canonical socket-monitoring recipe for this workshop — later steps reference them with a different port.
-
      - **Linux**:
 
        ```bash
@@ -428,18 +427,20 @@ HTTP/3 completely abandons TCP in favor of the UDP-based **QUIC** protocol.
 
 ```bash
 brew install curl
-alias curl=$(find $(brew --prefix) -name curl |grep bin/curl)
+export PATH="$(brew --prefix curl)/bin:$PATH"
 curl --version | grep HTTP3
 ```
 
 > **Why abandon TCP? (Resolving TCP-level HoL Blocking)**:
 > TCP treats all data as a "single pipe" and performs order guarantee for the entire stream. QUIC performs order guarantee on a **"per-stream"** basis. If a packet for one stream is lost, only that stream waits for retransmission, while other streams continue without being blocked. This is the technical essence of resolving HoL Blocking.
 
-**0-RTT caution**: 0-RTT is an optimization available only when there was prior communication with the peer, and the server may still reject it. Early data can be replayed on the network, so limit it to idempotent operations such as GET, never state-changing requests.
+**When to use 0-RTT.** A compatible client and server can resume a session, letting the client send early data before the handshake completes. Early data can be replayed. Limit it to safe methods such as GET on routes whose side effects tolerate replay. PUT and DELETE are idempotent but are classified as unsafe. [RFC 8470 §§3–4](https://www.rfc-editor.org/rfc/rfc8470.html#section-3)
+
+The command below verifies negotiation of HTTP/3. Verifying 0-RTT requires separate client or server instrumentation showing session resumption and acceptance of early data.
 
 ```bash
 # Access via HTTP/3
-curl --http3 -k -v https://localhost:8444/
+curl --http3-only -k -v https://localhost:8444/
 ```
 
 ### ✅ Verification Checkpoints

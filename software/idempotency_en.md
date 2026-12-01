@@ -45,7 +45,7 @@ sequenceDiagram
 
 **What you will learn:**
 
-1. **Definition of Idempotency**: The property where performing the same operation multiple times does not change the result.
+1. **Definition of Idempotency**: Repeating an operation has the same intended effect on state as performing it once.
 2. **Idempotency Key**: A pattern using client-generated unique identifiers.
 3. **Designing for Idempotency**: Relationship between HTTP methods and idempotency.
 
@@ -71,20 +71,24 @@ In distributed systems, network failures and timeouts occur daily.
 
 ## HTTP Methods and Idempotency
 
-| Method | Idempotent | Description                                                          |
-| :----- | :--------- | :------------------------------------------------------------------- |
-| GET    | ✅ Yes     | Retrieval only (no side effects)                                     |
-| HEAD   | ✅ Yes     | Header retrieval only (no side effects)                              |
-| PUT    | ✅ Yes     | Full replacement (same data results in same state)                   |
-| DELETE | ✅ Yes     | Resource deletion (2nd call is 404, but state is the same)           |
-| POST   | ❌ No      | Resource creation (each call creates a new resource)                 |
-| PATCH  | ⚠️ Depends | Content dependent (absolute values are idempotent, relative are not) |
+HTTP idempotency describes the intended server-side effect of a request. A retry can return a different status code and produce another access log entry. The charge sample below runs as a CLI. The diagrams illustrate a possible HTTP API. [RFC 9110 §9.2.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2.2)
+
+| Method | Idempotent | Description                                                                                                   |
+| :----- | :--------- | :------------------------------------------------------------------------------------------------------------ |
+| GET    | ✅ Yes     | Read a representation of the resource                                                                         |
+| HEAD   | ✅ Yes     | Read headers corresponding to GET                                                                             |
+| PUT    | ✅ Yes     | Full replacement (same data results in same state)                                                            |
+| DELETE | ✅ Yes     | Resource deletion (The first call may return 204 and the retry 404. The resource is absent after either call) |
+| POST   | ❌ No      | Resource creation (each call creates a new resource)                                                          |
+| PATCH  | ⚠️ Depends | Content dependent (absolute values are idempotent, relative are not)                                          |
 
 **Important**: POST is non-idempotent by default. Without special duplicate detection mechanisms, sending the same request twice may result in two different resources being created. If idempotency is needed, implement server-side duplicate detection (e.g., Idempotency Key) or design for idempotent behavior.
 
 ---
 
 ## Architecture
+
+The CLI stores balances in Redis under `balance:<user>` and completed results under `idemp:<key>`. The CLI label `DB (Freshly Processed)` identifies the path that updated the balance.
 
 ### Idempotency Key Pattern
 
@@ -198,32 +202,19 @@ go run main.go -user user2 -amount 100 -idempotency-key "$key"
 
 The sample stores processing results in Redis for 24 hours, using the `idemp:` key prefix.
 
-**Go Code Structure:**
+In the same shell as STEP 2, inspect the stored request and response and the remaining lifetime in seconds. If you started Redis with Docker, replace `podman` with `docker`.
 
-```go
-// Infra: Redis implementation (simplified from the sample)
-type RedisIdempotencyStore struct {
-    client *redis.Client
-    ttl    time.Duration  // 24 hours in the sample
-}
-
-func (s *RedisIdempotencyStore) GetResult(ctx context.Context, key string) ([]byte, error) {
-    val, err := s.client.Get(ctx, "idemp:"+key).Bytes()
-    if err == redis.Nil {
-        return nil, nil
-    }
-    return val, err
-}
-
-func (s *RedisIdempotencyStore) SaveResult(ctx context.Context, key string, result []byte) error {
-    return s.client.Set(ctx, "idemp:"+key, result, s.ttl).Err()
-}
+```bash
+podman exec idempotency-redis redis-cli GET "idemp:$key"
+podman exec idempotency-redis redis-cli TTL "idemp:$key"
 ```
+
+`GET` returns JSON with `request` and `response`. Right after the request, `TTL` returns a positive value up to 86400. `-1` means the key has no expiry, and `-2` means the key is absent. See the [Redis adapter](assets/idempotency/infra/idempotency_store.go) for the storage implementation.
 
 ### ✅ Checkpoint
 
 - [ ] Confirmed processing results are saved in Redis
-- [ ] Confirmed Key is cleared after TTL expiration
+- [ ] Confirmed the result key has a positive remaining TTL
 
 ### STEP 4: Read the Idempotent Charge Processing
 
@@ -232,6 +223,8 @@ The sample's `ChargeUsecase.Execute` retrieves a result, obtains a Redis `SETNX`
 Read the [usecase](assets/idempotency/usecase/charge_usecase.go) and [Redis lock adapter](assets/idempotency/infra/idempotency_store.go). The executable sample validates the user and positive amount, checks the result, acquires an ownership token, rechecks the result, updates the balance, and saves both request and response. Reusing a key for a different request is rejected. Redis and decoding errors stop processing.
 
 The stored result now includes the original request. Results saved by older versions are rejected rather than treated as successful responses; use a fresh key for a new exercise.
+
+If saving the result fails immediately after the balance update, the next attempt can miss the stored result and charge again. On this error, reconcile the balance with the operation record before retrying. In production, commit the balance change and the result record in one transaction and control concurrent updates to the same account.
 
 ### ✅ Checkpoint
 
@@ -271,43 +264,22 @@ sequenceDiagram
     API-->>C1: 200 OK
 ```
 
-The sample also uses Redis `SETNX` (Set if Not eXists) and returns an error when the same key is already being processed. The sample uses an ownership token as shown below; the failure and concurrency limits still apply.
-
-```go
-token, err := store.Lock(ctx, key)
-if err != nil { return nil, err }
-if token == "" { return nil, ErrRequestInProgress }
-// The adapter atomically compares the token before deleting the lock.
-// See Execute for bounded cleanup after request cancellation.
-defer store.Unlock(context.WithoutCancel(ctx), key, token)
-```
+The Redis adapter uses `SetNX` to set an ownership token with a 30-second expiry only when the lock key is absent. The CLI returns an in-progress error if it cannot acquire the lock. On release, a Lua script compares the token and deletes the lock atomically. `Execute` tries to release the lock even after request cancellation and gives cleanup its own two-second timeout. Work can continue after the lock expires and overlap with another attempt.
 
 ### 2. Key Expiration Strategy
 
-| Use Case    | Recommended TTL | Reason                                  |
-| :---------- | :-------------- | :-------------------------------------- |
-| Payments    | 48 hours        | Inquiry window after payment completion |
-| Inventory   | 15 minutes      | Cart session duration                   |
-| File Upload | 24 hours        | Grace period for upload completion      |
+The sample retains completed results for 24 hours. Retrying with an expired key can start a new operation because the stored result is gone. Choose retention based on the longest client retry window and the time needed to reconcile after a failure. For payments that need longer protection against duplicate processing, reconcile operation IDs and outcomes against a durable transaction record.
 
 ### 3. Partial Idempotency
 
-Even if the whole operation isn't idempotent, ensure critical sections are.
-
-```go
-// Logging doesn't need to be idempotent
-log.Printf("Charge request received: %v", req)
-
-// Ensure only balance update is idempotent
-result, err := uc.chargeWithIdempotency(ctx, req)
-```
+When a charge API is retried, the same operation should debit the balance once. The service can still log every received request. If a notification or receipt also needs to be sent once, define that effect explicitly and use the transaction ID to detect duplicates.
 
 ---
 
 ## What you learned
 
 - Why retries without idempotency keys double-charge, double-create, or corrupt state
-- How to mint and store idempotency keys so the same request always resolves to the same result
+- How to use an idempotency key to reuse a stored result when retrying the same request
 - How to balance trade-offs: which operations are naturally idempotent, which need explicit keys
 - How to run and clean up the Redis-backed sample CLI end to end
 

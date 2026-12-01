@@ -424,18 +424,20 @@ HTTP/3 は TCP ではなく、UDP ベースの **QUIC** プロトコル上で動
 
 ```bash
 brew install curl
-alias curl=$(find $(brew --prefix) -name curl |grep bin/curl)
+export PATH="$(brew --prefix curl)/bin:$PATH"
 curl --version | grep HTTP3
 ```
 
 > **なぜ TCP をやめたのか？ (TCP レベル of HoL Blocking 解消)**:
 > TCP は順序保証を全データに対して一括で行う「一本のパイプ」です。QUIC は、順序保証を「ストリーム単位」で行うため、パケットロスが起きた「特定のストリーム」だけを再送し、他のストリームは止めることなく流し続けることができます。これが HoL Blocking 解消の技術的本質です。
 
-**0-RTT の注意**: 0-RTT は以前に接続した相手に限り使える最適化で、サーバーが受け入れるかは別です。early data はネットワーク上で再送（replay）され得るため、状態変更を伴うリクエストには使わず、GET などの冪等な操作に限定します。
+**0-RTT の適用条件**。対応するクライアントとサーバーがセッションを再開する際、クライアントはハンドシェイクの完了前に early data を送れます。early data はリプレイされ得ます。許可する操作は、GET などの安全なメソッドのうち、再実行時の副作用も許容できるものに限ります。PUT や DELETE は冪等ですが、安全なメソッドには該当しません。 [RFC 8470 §§3–4](https://www.rfc-editor.org/rfc/rfc8470.html#section-3)
+
+以下のコマンドは HTTP/3 のネゴシエーションを確認します。0-RTT の確認には、セッション再開と early data の受理を示す別のクライアントまたはサーバーの計測が必要です。
 
 ```bash
 # HTTP/3 でアクセス
-curl --http3 -k -v https://localhost:8444/
+curl --http3-only -k -v https://localhost:8444/
 ```
 
 ### ✅ チェックポイント

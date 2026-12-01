@@ -45,7 +45,7 @@ sequenceDiagram
 
 **この実習で理解すること:**
 
-1. **冪等性の定義**: 同じ操作を何度行っても結果が変わらない性質。
+1. **冪等性の定義**: 同じ操作を繰り返したとき、意図された状態への効果が 1 回だけ実行した場合と等しい性質。
 2. **Idempotency Key**: クライアント生成の一意識別子を活用したパターン。
 3. **冪等性の設計**: HTTP メソッドと冪等性の関係。
 
@@ -71,20 +71,24 @@ sequenceDiagram
 
 ## HTTP メソッドと冪等性
 
-| メソッド | 冪等性  | 説明                                                           |
-| :------- | :------ | :------------------------------------------------------------- |
-| GET      | ✅ あり | リソースの取得のみ（副作用なし）                               |
-| HEAD     | ✅ あり | ヘッダーの取得のみ（副作用なし）                               |
-| PUT      | ✅ あり | リソースの完全置換（同じデータなら同じ結果）                   |
-| DELETE   | ✅ あり | リソースの削除（2回目は404だが状態は同じ）                     |
-| POST     | ❌ なし | リソースの作成（同じデータでも毎回新しいリソースが作成される） |
-| PATCH    | ⚠️ 依存 | 変更内容による（絶対値なら冪等、相対値なら非冪等）             |
+HTTP の冪等性は、リクエストが意図するサーバー側の効果に関する性質です。再試行でステータスコードが変わることや、アクセスログが追加されることはあります。以下の課金例は CLI で動かし、図の HTTP 応答は API 化した場合の例です。 [RFC 9110 §9.2.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2.2)
+
+| メソッド | 冪等性  | 説明                                                                                |
+| :------- | :------ | :---------------------------------------------------------------------------------- |
+| GET      | ✅ あり | リソースの表現を読み取る                                                            |
+| HEAD     | ✅ あり | GET に対応するヘッダーを読み取る                                                    |
+| PUT      | ✅ あり | リソースの完全置換（同じデータなら同じ結果）                                        |
+| DELETE   | ✅ あり | リソースの削除（初回は 204、再試行は 404 になり得る。対象はどちらの場合も削除済み） |
+| POST     | ❌ なし | リソースの作成（同じデータでも毎回新しいリソースが作成される）                      |
+| PATCH    | ⚠️ 依存 | 変更内容による（絶対値なら冪等、相対値なら非冪等）                                  |
 
 **重要**: POST はデフォルトで非冪等です。特別な重複検出機構がなければ、同じリクエストを 2 回送ると 2 つの異なるリソースが作成される可能性があります。冪等性が必要な場合は、サーバー側で重複検出（例：Idempotency Key）を実装するか、冪等性を保証する設計にしてください。
 
 ---
 
 ## アーキテクチャ
+
+実習の CLI は残高を Redis の `balance:<user>`、完了結果を `idemp:<key>` に保存します。CLI 出力の `DB (Freshly Processed)` は、残高更新を実行した経路を示すラベルです。
 
 ### Idempotency Key パターン
 
@@ -198,32 +202,19 @@ go run main.go -user user2 -amount 100 -idempotency-key "$key"
 
 サンプルでは Redis に処理結果を 24 時間保存します。キーの接頭辞は `idemp:` です。
 
-**Go コードの構造:**
+STEP 2 と同じシェルで、保存された要求・応答と残り秒数を確認します。Docker で起動した場合は `podman` を `docker` に読み替えます。
 
-```go
-// Infra: Redis 実装（サンプルを簡略化）
-type RedisIdempotencyStore struct {
-    client *redis.Client
-    ttl    time.Duration  // サンプルでは 24 時間
-}
-
-func (s *RedisIdempotencyStore) GetResult(ctx context.Context, key string) ([]byte, error) {
-    val, err := s.client.Get(ctx, "idemp:"+key).Bytes()
-    if err == redis.Nil {
-        return nil, nil
-    }
-    return val, err
-}
-
-func (s *RedisIdempotencyStore) SaveResult(ctx context.Context, key string, result []byte) error {
-    return s.client.Set(ctx, "idemp:"+key, result, s.ttl).Err()
-}
+```bash
+podman exec idempotency-redis redis-cli GET "idemp:$key"
+podman exec idempotency-redis redis-cli TTL "idemp:$key"
 ```
+
+`GET` は `request` と `response` を含む JSON を返します。実行直後の `TTL` は 0 より大きく 86400 以下です。`-1` は有効期限なし、`-2` はキーが存在しないことを示します。保存と読み取りの実装は [Redis アダプター](assets/idempotency/infra/idempotency_store.go) で確認できます。
 
 ### ✅ チェックポイント
 
 - [ ] Redis に処理結果が保存されていることを確認した
-- [ ] TTL 期限切れ後に Key がクリアされることを確認した
+- [ ] TTL で結果キーの残り秒数を確認した
 
 ### STEP 4: 冪等性付き課金処理を読む
 
@@ -232,6 +223,8 @@ func (s *RedisIdempotencyStore) SaveResult(ctx context.Context, key string, resu
 [ユースケース](assets/idempotency/usecase/charge_usecase.go)と[Redis ロックアダプター](assets/idempotency/infra/idempotency_store.go)を読みます。実行可能なサンプルはユーザーと正の金額を検証し、結果確認、所有者トークンによるロック取得、結果の再確認、残高更新、リクエストと結果の保存を行います。同じキーを異なる要求で使うとエラーになります。Redis やデコードのエラー時も処理を停止します。
 
 保存結果に元のリクエストを含める形式に変更しています。旧版の保存結果は成功応答として扱わず拒否するため、新しい演習には新しいキーを使ってください。
+
+残高更新直後に結果保存が失敗した場合、次の実行では保存済み結果が見つからず、再度課金する可能性があります。このエラーが出たら、再試行の前に残高と処理記録を照合します。実運用では、残高更新と結果レコードの確定を同一トランザクションに含め、同一口座の並行更新も制御します。
 
 ### ✅ チェックポイント
 
@@ -271,43 +264,22 @@ sequenceDiagram
     API-->>C1: 200 OK
 ```
 
-サンプルも Redis の `SETNX`（Set if Not eXists）を使い、同じキーが処理中ならエラーを返します。サンプルは次のように所有者トークンを使います。障害時と並行処理の制約は引き続き存在します。
-
-```go
-token, err := store.Lock(ctx, key)
-if err != nil { return nil, err }
-if token == "" { return nil, ErrRequestInProgress }
-// The adapter atomically compares the token before deleting the lock.
-// See Execute for bounded cleanup after request cancellation.
-defer store.Unlock(context.WithoutCancel(ctx), key, token)
-```
+ロック取得に使う Redis の `SetNX` は、キーが存在しない場合だけ、所有者トークンを有効期限 30 秒で設定します。取得できなければ CLI は処理中エラーを返します。解除時は、Lua スクリプトでトークンの照合と削除を原子的に行います。`Execute` はリクエストがキャンセルされても解除を試み、解除処理には独立した 2 秒のタイムアウトを設けています。ロック期限を超えて実行中の処理は継続するため、期限切れ後は別の実行と重なる可能性があります。
 
 ### 2. Key の有効期限戦略
 
-| ユースケース         | 推奨 TTL | 理由                           |
-| :------------------- | :------- | :----------------------------- |
-| 課金処理             | 48時間   | 決済完了後の問い合わせ対応期間 |
-| 在庫確保             | 15分     | カートのセッション時間         |
-| ファイルアップロード | 24時間   | アップロード完了の猶予期間     |
+サンプルでは、完了結果を 24 時間保持します。期限が切れたキーを再送すると、保存済み結果が見つからず、新規の操作として扱われ得ます。保持期間は、クライアントが再試行する最大期間と、障害後に処理結果を照合する期間から決めます。二重処理を長期間防ぐ必要がある決済では、操作 ID と結果を永続的な取引記録で照合します。
 
 ### 3. 部分的な冪等性
 
-全操作が冪等でなくても、クリティカルな部分のみ冪等にします。
-
-```go
-// ログ記録は非冪等でも問題ない
-log.Printf("Charge request received: %v", req)
-
-// 残高更新のみ冪等性を保証
-result, err := uc.chargeWithIdempotency(ctx, req)
-```
+課金 API の再試行では、同じ取引による残高の減少を 1 回に抑えます。一方、受信ログはリクエストごとに残せます。通知や領収書送信も 1 回に抑える要件があるなら、その効果を別途定義し、同じ取引 ID で重複を検出できるよう設計します。
 
 ---
 
 ## 学んだこと
 
 - 冪等性キーなしで再試行すると、二重課金・二重作成・状態破壊が起きる理由
-- 同じリクエストが常に同じ結果になるよう、冪等性キーを発行・保存する方法
+- 同じキーと要求内容で再試行した際に、保存済みの結果を再利用する方法
 - トレードオフの整理: どの操作が本質的に冪等で、どの操作に明示的なキーが必要か
 - Redis バックエンドのサンプル CLI をエンドツーエンドで実行・片付けする方法
 
