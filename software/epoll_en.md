@@ -1,309 +1,236 @@
-# How epoll and Single-Threaded Async Execution Work (Concurrent HTTP GETs in C)
+# Learning Asynchronous I/O with epoll (C HTTP Client)
 
-> **⏱️ Estimated Time**: Approx. 45 minutes
-> **🎯 Level**: Intermediate
-> **💻 Environment**: Linux (Ubuntu 22.04/24.04, WSL2, or a Linux container), `gcc` or `clang`, Go 1.23+
+> **Time**: About 45 minutes
+> **Level**: Intermediate
+> **Environment**: Linux, `gcc` or `clang`, Go 1.23+
 
-This workshop uses a minimal C program that executes **three concurrent HTTP GET requests on a single OS thread (`Threads: 1`)** with Linux `epoll` to explain three core questions:
+This workshop walks through a C program that waits for three HTTP requests at the same time on one OS thread. The goal is not to build a general HTTP client. It is to understand how each `epoll` event lets the program continue from saved request state.
 
-1. Why `async` I/O consumes no per-connection OS threads while waiting
-2. How the OS wakes up a sleeping thread when an `fd` is signaled and executes the continuation
-3. What actually happens inside that single thread
+## What You Will Learn
 
-> **💡 Glossary**: See the [Glossary](../infra/glossary_en.md) for general technical terms referenced across workshops.
+- `O_NONBLOCK` makes socket operations return instead of waiting for the network.
+- `epoll_ctl` registers sockets and the events to watch for.
+- `epoll_wait` returns ready sockets, and `event.data.ptr` identifies the matching request state.
+- When a send or receive cannot finish at once, save progress and wait for the next event.
 
-## Goal
+## Setup and Run
 
-Understand the complete path of single-threaded `epoll` async I/O—from kernel wait queues to resuming a heap-allocated state machine via `ev.data.ptr` in C—and observe it by compiling, running, and `strace`-ing the code.
-
-```mermaid
-sequenceDiagram
-    participant App as C App (Threads: 1)
-    participant EP as Kernel eventpoll (rbr / rdllist / wq)
-    participant Sock as Kernel Socket (sk_receive_queue + wait_queue)
-    participant Srv as Go Test Server (/fake1/N)
-
-    App->>Sock: connect(fd) with O_NONBLOCK -> EINPROGRESS
-    App->>EP: epoll_ctl(ADD, fd, EPOLLOUT, ev.data.ptr=req)
-    EP->>Sock: Attach ep_poll_callback to Sock wait_queue
-    Note over App: req is a heap struct HttpReq (no thread needed)
-
-    App->>EP: epoll_wait(epfd) -> rdllist empty, sleep on 1 thread (0% CPU)
-    Srv-->>Sock: Sleep N seconds, then send HTTP response
-    Sock->>EP: sk_data_ready() -> invoke ep_poll_callback
-    EP->>EP: Append epitem to rdllist
-    EP-->>App: wake_up() eventpoll.wq (back to TASK_RUNNING)
-
-    EP-->>App: Return events[i].data.ptr (= req)
-    App->>App: Inspect req->state and run step_req(req)
-    App->>Sock: recv(fd) -> on EAGAIN keep req->recv_buf and return
-```
-
-**What you will understand:**
-
-1. **Why waiting consumes no threads**: With `O_NONBLOCK`, `connect()` and `recv()` return immediately instead of sleeping. Each waiting request sits in a small heap struct (`struct HttpReq`) rather than a sleeping OS thread with a multi-megabyte stack.
-2. **How the OS wakes and resumes continuations**: `ep_poll_callback` attached to the socket's `wait_queue` populates `rdllist` and wakes `eventpoll.wq`. Then `epoll_wait()` returns the `ev.data.ptr` pointer you registered, letting user space resume `step_req`.
-3. **Inside the single thread**: One thread alternates between `epoll_wait()` and short `step_req()` calls, completing `/fake1/1` (1s) and `/fake1/2` (2s) while `/fake1/3` (3s) is still sleeping on the server.
-
----
-
-## Prerequisites
-
-- [ ] Linux environment (`<sys/epoll.h>` is Linux-specific; Ubuntu, WSL2, or a Linux container)
-- [ ] `gcc` or `clang`, and `make`
-- [ ] Go 1.23+ (used to run the local test HTTP server `server/`)
-
-The code for this workshop lives in [`software/assets/epoll/`](assets/epoll/).
+The sample is in [`software/assets/epoll/`](assets/epoll/). This workshop covers Linux `epoll` only, so it requires a Linux environment. macOS `kqueue` and Windows I/O Completion Ports (IOCP) are corresponding mechanisms for asynchronous I/O on those operating systems, but are outside this workshop's scope.
 
 ```bash
 cd software/assets/epoll
-ls -la
-# Expected output:
-# Makefile  README.md  epoll_http.c  server/
+make test
+make run
 ```
 
----
+`make run` starts the Go test server and builds and runs the C client. The three response bodies appear in the order `/fake1/1`, `/fake1/2`, `/fake1/3`. The server waits for the number of seconds in each path before replying.
 
-## Deep Dive: How 1 Thread Runs Concurrent HTTP GETs with epoll
-
-### 1. Why Blocking I/O Consumes Threads While Async Does Not
-
-#### Blocking I/O
-
-When a thread calls blocking `connect()` or `recv()` and the peer has not responded yet, the kernel transitions that thread to `TASK_INTERRUPTIBLE` (sleeping), appends it to the socket's wait queue, and calls `schedule()` to switch to another thread.
-
-Because **in-flight progress ("where in the HTTP exchange am I?") lives on the OS thread's call stack**, running 3 concurrent HTTP GETs requires 3 sleeping threads (and 10,000 concurrent requests would tie up 10,000 threads and gigabytes of stack memory).
-
-#### Non-Blocking Async I/O (`O_NONBLOCK` + `epoll`)
-
-With `fcntl(fd, F_SETFL, O_NONBLOCK)`, the kernel never puts the calling thread to sleep:
-
-- When `connect()` cannot finish immediately -> it returns `-1` with `errno = EINPROGRESS`.
-- When `recv()` sees an empty receive buffer -> it returns `-1` with `errno = EAGAIN` (or `EWOULDBLOCK`).
-
-Progress (`state`, `send_off`, `recv_buf`) lives in a **heap-allocated `struct HttpReq`**, and the handler simply `return`s on `EAGAIN`, releasing the thread. Waiting requests consume zero per-request OS threads.
-
-| Kernel Structure (`eventpoll`) | Data Structure     | Role                                                     | Complexity             |
-| :----------------------------- | :----------------- | :------------------------------------------------------- | :--------------------- |
-| `rbr`                          | Red-Black Tree     | Stores monitored `fd` entries (`epitem`) for add/mod/del | $O(\log N)$            |
-| `rdllist`                      | Doubly-Linked List | Holds only the `epitem` entries that are ready           | $O(1)$ per ready event |
-| `wq`                           | Wait Queue         | Holds the single thread sleeping inside `epoll_wait()`   | Wakes only waiters     |
-
----
-
-### 2. How the OS Wakes Up the Thread When an fd Is Signaled
-
-1. **Registration (`epoll_ctl(ADD)`)**: The kernel inserts an `epitem` into `eventpoll.rbr` and attaches **`ep_poll_callback`** to the target socket's `wait_queue`. Your `ev.data.ptr = req` pointer is stored on that `epitem`.
-2. **Sleeping (`epoll_wait()`)**: The single thread calls `epoll_wait()`. When `rdllist` is empty, the kernel adds this thread to `eventpoll.wq`, sets its state to `TASK_INTERRUPTIBLE`, and calls `schedule()` (0% CPU usage).
-3. **Packet Arrival & Callback**: When TCP data arrives from the server, a NIC interrupt -> NAPI softirq -> `sk_receive_queue` append -> `sk_data_ready()` invokes **`ep_poll_callback`** via the socket's `wait_queue`.
-4. **Queueing & Wakeup**: `ep_poll_callback` appends the `epitem` to `eventpoll.rdllist` and calls `wake_up()` on `eventpoll.wq`, moving the sleeping thread back to `TASK_RUNNING`.
-5. **Returning to User Space**: `epoll_wait()` copies only the ready items from `rdllist` into `events[]` and returns.
-
-**Crucially, the Linux kernel knows nothing about C functions or continuations.** It simply hands back the `ev.data.ptr` pointer you provided earlier. User space resumes the continuation in two lines:
-
-```c
-struct HttpReq *req = (struct HttpReq *)events[i].data.ptr;
-step_req(epfd, req, events[i].events, &active, &t0);
-```
-
----
-
-### 3. How One Thread Executes Continuations Across Tasks
-
-In `epoll_http.c`, the entire process literally has **one OS thread (`Threads: 1`)**. Here is how three HTTP GET requests (`/fake1/3`, `/fake1/1`, `/fake1/2`) make concurrent progress inside it:
+## First, See the Whole Flow
 
 ```text
-[Call stack of the 1 OS thread]
-main()
-  └─ while (active > 0):
-       ├─ epoll_wait(epfd, events, 3, -1)   <-- Sleeps until any socket is ready
-       └─ for (i = 0; i < n; i++):
-            └─ step_req(events[i].data.ptr) <-- Always returns in microseconds
-                 ├─ ST_CONNECTING: check SO_ERROR -> ST_WRITING
-                 ├─ ST_WRITING:    send GET -> switch to EPOLLIN -> return
-                 └─ ST_READING:    recv() -> on EAGAIN, return immediately
+main
+  ├─ epoll_create1: create the event collection
+  ├─ start_request × 3: create sockets, connect, and register writable events
+  └─ while (active > 0)
+       ├─ epoll_wait: wait until at least one socket is ready
+       └─ handle_event: advance that socket's request state
 ```
 
-The Go test server `server/main.go` handles `/fake1/<seconds>` by calling `time.Sleep()` for that duration and returning `200 OK`. On the C side:
+The program does not keep a C function call suspended while waiting. It saves what to do next and the send/receive progress in `struct Request`. When an event arrives, it uses that structure to continue.
 
-1. `main()` starts `/fake1/3`, `/fake1/1`, and `/fake1/2` with `O_NONBLOCK`, sends each `GET` request, switches all three fds to `EPOLLIN`, unwinds its call stack, and sleeps inside `epoll_wait()` (1 thread, 0% CPU).
-2. After ~1s, the server replies to `/fake1/1`. The OS wakes `epoll_wait()`, and the single thread pulls `/fake1/1`'s `HttpReq*` from `events[0].data.ptr` and completes it.
-3. Similarly, `/fake1/2` wakes and finishes around ~2s, and `/fake1/3` wakes and finishes around ~3s (if a response arrives in chunks, `handle_read()` saves partial bytes in `req->recv_buf` and yields on `EAGAIN`).
+## Reading the C Code
 
-Sequential blocking requests would take `3 + 1 + 2 = 6s`; on 1 OS thread with `epoll`, all three finish in **~3 seconds**.
+The code is [`epoll_http.c`](assets/epoll/epoll_http.c). Follow it in this order to understand the control flow.
 
----
+### The Three epoll System Calls
 
-### 4. Mapping to Go's Runtime (`netpoller`) and `async/await`
+This sample creates an instance with `epoll_create1()`, adds, changes, and removes sockets with `epoll_ctl()`, and waits for ready sockets with `epoll_wait()`. These three calls are the basic flow for using epoll.
 
-Rust `async/await`, Node.js (libuv), and Go's `netpoller` all perform the exact same OS-level dance underneath:
+#### `epoll_create1()` — Create the Monitoring Instance
 
-| Role                   | C Code in This Workshop (`epoll_http.c`)      | Go Runtime (`netpoller` + G-P-M)                        |
-| :--------------------- | :-------------------------------------------- | :------------------------------------------------------ |
-| Multiplexing Syscalls  | `epoll_create1` / `epoll_ctl` / `epoll_wait`  | Managed internally by `runtime/netpoll_epoll.go`        |
-| Waiting State Storage  | Heap `struct HttpReq` (`state`, `recv_buf`)   | Heap-backed Goroutine `G` (2 KB initial stack + PC)     |
-| Resolving Continuation | Cast `events[i].data.ptr` back to `HttpReq*`  | `epoll_event.data` -> `pollDesc` -> `goready(gp)`       |
-| Yielding on `EAGAIN`   | `return` from `handle_read()` to `epoll_wait` | `internal/poll` calls `gopark()`, freeing OS thread `M` |
-
-In fact, the Go test server `server/main.go` uses `net/http` (one goroutine per request calling `time.Sleep`), which relies on Go's `netpoller` (`epoll`) underneath as well.
-
----
-
-## Steps
-
-### STEP 1: Inspect the Source Files
-
-Move to `software/assets/epoll` and check the size of `epoll_http.c` and `server/main.go`.
-
-```bash
-cd software/assets/epoll
-wc -l epoll_http.c server/main.go
-# Expected output:
-#   258 epoll_http.c
-#    44 server/main.go
-#   302 total
+```c
+int epoll_fd = epoll_create1(0);
 ```
 
-`epoll_http.c` consists of just `start_get()`, `handle_write()`, `handle_read()`, `step_req()`, and the `while (active > 0)` loop in `main()`. The server is equally small: `fakeHandler()` parses `/fake1/<seconds>` and calls `time.Sleep()`.
+- `epoll_create1()` creates an epoll instance that manages file descriptors and the events of interest for them.
+- The argument `0` means no optional flags are requested. Passing `EPOLL_CLOEXEC` would prevent this file descriptor from being inherited by a program started with `exec`. This sample does not call `exec`, so it uses `0`.
+- On success, it returns a file descriptor for the epoll instance. The program stores it in `epoll_fd` and passes it to `epoll_ctl()` and `epoll_wait()`.
+- On failure, it returns `-1` and sets `errno` to describe the error.
 
-```bash
-make test
-# Expected output:
-# cd server && go test -race -v ./...
-# === RUN   TestFakeHandler
-# --- PASS: TestFakeHandler (0.01s)
-# PASS
-# ok  	github.com/sokoide/workshop/software/assets/epoll/server	...
+This does not create a socket. It creates the “container” used to monitor multiple sockets.
+
+#### `epoll_ctl()` — Configure Which Sockets and Events to Monitor
+
+```c
+epoll_ctl(epoll_fd, EPOLL_CTL_ADD, request->fd, &event);
 ```
 
-#### ✅ Checkpoint
+The arguments, from left to right, mean:
 
-- [ ] Verified `start_get()` configures `O_NONBLOCK`, calls `connect()`, and sets `ev.data.ptr = req`
-- [ ] Verified `fakeHandler` in `server/main.go` sleeps for the requested `/fake1/<seconds>` and returns `200 OK`
-- [ ] Check question: What happens if you assign a stack-local `&req` address to `ev.data.ptr` inside `start_get()`? (Hint/sample answer: Once `start_get()` returns, that stack pointer becomes dangling, leading to undefined behavior when `epoll_wait()` returns it to `step_req()`)
+1. `epoll_fd`: the epoll instance to change.
+2. `EPOLL_CTL_ADD`: add a new file descriptor to the monitored set.
+3. `request->fd`: the socket to monitor.
+4. `&event`: the condition to notify about and the value to return with the notification.
 
----
+Here, `event.events = EPOLLOUT` requests a notification when the socket is writable, and `event.data.ptr = request` associates the event with its `Request`. After the connection completes and the request is sent, `EPOLL_CTL_MOD` switches the notification to `EPOLLIN` (readable). When processing finishes, `EPOLL_CTL_DEL` removes the socket from monitoring. This sample passes `NULL` as the fourth argument for `DEL`.
 
-### STEP 2: Build and Run 3 Concurrent HTTP GETs on 1 Thread
+The call returns `0` on success and `-1` on failure. This sample prints the error with `perror()` and exits if it fails.
 
-Run `make run`. It starts the Go server on `127.0.0.1:18080`, builds `epoll_http`, and sends concurrent GET requests to `/fake1/3`, `/fake1/1`, and `/fake1/2`.
+#### `epoll_wait()` — Wait for Ready Events
 
-```bash
-make run
-# Expected output (timings, wakeups, and pointer addresses vary by environment):
-# Process Threads:	1
-# [start]  /fake1/3       fd=4 ptr=0x... (EINPROGRESS -> wait EPOLLOUT)
-# [start]  /fake1/1       fd=5 ptr=0x... (EINPROGRESS -> wait EPOLLOUT)
-# [start]  /fake1/2       fd=6 ptr=0x... (EINPROGRESS -> wait EPOLLOUT)
-# [   0ms] /fake1/3       sent GET -> switched to EPOLLIN (yield to loop)
-# [   0ms] /fake1/1       sent GET -> switched to EPOLLIN (yield to loop)
-# [   0ms] /fake1/2       sent GET -> switched to EPOLLIN (yield to loop)
-# [1002ms] /fake1/1       DONE (wakeups=2, yields=0) body=ok path=/fake1/1 slept=1s
-# [2002ms] /fake1/2       DONE (wakeups=2, yields=0) body=ok path=/fake1/2 slept=2s
-# [3002ms] /fake1/3       DONE (wakeups=2, yields=0) body=ok path=/fake1/3 slept=3s
-# Total elapsed: 3002ms (all 3 requests completed on 1 OS thread)
+```c
+int count = epoll_wait(epoll_fd, events, REQUEST_COUNT, -1);
 ```
 
-Observe three key facts in the output:
+1. `epoll_fd`: the epoll instance to wait on.
+2. `events`: the array where ready events are returned.
+3. `REQUEST_COUNT`: the maximum number of events that fit in the array.
+4. `-1`: no timeout; wait until an event arrives.
 
-1. `Process Threads: 1`: Literally one OS thread exists in the entire process.
-2. At `[0ms]`, all three requests finish sending `GET` and switch to `EPOLLIN` (sleeping in `epoll_wait`).
-3. While `/fake1/3` is still waiting on the server, the same single thread wakes up for **`/fake1/1` (1s) -> `/fake1/2` (2s) -> `/fake1/3` (3s)**, finishing everything in ~3s instead of `3 + 1 + 2 = 6s`.
+When events are ready, the call returns their count. The program processes entries from `events[0]` through `events[count - 1]`. In each entry, `events[i].events` contains the ready condition (for example, `EPOLLIN`), and `events[i].data.ptr` is the `Request *` saved at registration. This connects a ready socket to its application state.
 
-#### ✅ Checkpoint
+On error, the call returns `-1`. If a signal interrupted the wait (`EINTR`), the program waits again; other errors are treated as failures.
 
-- [ ] Observed `Process Threads: 1`
-- [ ] Confirmed `/fake1/1` -> `/fake1/2` -> `/fake1/3` completion order and ~3s total elapsed time (not ~6s)
-- [ ] Check question: How long would the three requests take and in what order would they finish if run sequentially with blocking sockets on 1 thread? (Hint/sample answer: `3 -> 1 -> 2` taking ~6s total, because `/fake1/1` cannot start until `/fake1/3` completes)
+### 1. `struct Request` and Its States
 
----
+```c
+enum RequestState { CONNECTING, WRITING, READING, DONE };
+```
 
-### STEP 3: Trace Kernel `epoll` Syscalls with `strace`
+The state says what to do when an event arrives.
 
-Use two terminals to inspect the raw syscalls crossing the kernel boundary.
+- `CONNECTING`: check whether `connect()` has completed.
+- `WRITING`: send the HTTP request.
+- `READING`: read the response.
+- `DONE`: this request has finished.
 
-Terminal 1 (start the Go test server):
+`sent_bytes` and `received_bytes` store the current offsets. If `send()` or `recv()` handles only part of the data, the next event can continue at the saved offset.
+
+### 2. `start_request()` — Register a Socket
+
+1. `calloc()` creates a `Request`. The program needs to retain its information while waiting for events.
+2. `socket()` creates a TCP socket.
+3. `fcntl()` enables `O_NONBLOCK`. From this point, `connect()`, `send()`, and `recv()` return instead of waiting when they cannot make progress immediately.
+4. If `connect()` returns `-1` with `EINPROGRESS`, save `CONNECTING`. This is a normal result for a nonblocking connection.
+5. `epoll_ctl(..., EPOLL_CTL_ADD, ...)` registers the socket. The program first waits for `EPOLLOUT` (writable) and stores the matching `Request *` in `event.data.ptr`.
+
+`data.ptr` does not make the kernel resume C code. `epoll_wait()` returns the same value so the application can choose which request state to advance.
+
+### 3. `main()` — Wait for Events
+
+The final `-1` in `epoll_wait(epoll_fd, events, REQUEST_COUNT, -1)` means no timeout. The loop examines the number of entries returned in `events[]` and passes each one to `handle_event()`.
+
+`while (active > 0)` means “repeat waiting and handling events while requests remain unfinished.” `EINTR` means a signal interrupted the wait, so the program tries again.
+
+### 4. `handle_event()` — Advance the State
+
+- Get the `Request *` from `event.data.ptr`.
+- For `CONNECTING`, check the result with `getsockopt(..., SO_ERROR, ...)`. A socket becoming writable does not by itself prove that the connection succeeded.
+- For `WRITING`, keep calling `send()`. On a partial send, advance `sent_bytes`. On `EAGAIN` / `EWOULDBLOCK`, return with the state intact and wait for another notification.
+- After sending the full request, use `EPOLL_CTL_MOD` to switch monitoring to `EPOLLIN` (readable), then return.
+- For `READING`, keep calling `recv()` and append received bytes to `response`. On `EAGAIN`, return with those bytes saved. When the server closes the connection, `recv()` returns 0 and the response is complete.
+
+`EINTR` means a signal interrupted the system call. `EAGAIN` / `EWOULDBLOCK` means a nonblocking socket has no data it can process right now. They have different meanings, so the code handles them separately.
+
+### 5. Cleanup
+
+When the response is complete, the program removes the socket with `EPOLL_CTL_DEL` and closes it. At the end, `main()` frees each `Request` and closes the epoll instance.
+
+## Observe the Behavior
+
+Run `make run` and confirm that responses appear in the 1-second, 2-second, then 3-second order. Sequential blocking requests would take about 6 seconds in total. This example starts all three first and waits for their responses together, so the total is about 3 seconds.
+
+On Linux, use `strace` to inspect the system calls. Start the server in another terminal first.
 
 ```bash
 cd software/assets/epoll/server
 go run . 127.0.0.1:18080
-# Expected output:
-# 2026/... listening on http://127.0.0.1:18080
 ```
-
-Terminal 2 (trace `epoll_http`):
 
 ```bash
 cd software/assets/epoll
-strace -e trace=epoll_create1,epoll_ctl,epoll_wait,epoll_pwait,connect,recvfrom ./epoll_http
-# Expected output (excerpt):
-# epoll_create1(EPOLL_CLOEXEC)            = 3
-# connect(4, ..., 16)                     = -1 EINPROGRESS (Operation now in progress)
-# epoll_ctl(3, EPOLL_CTL_ADD, 4, {events=EPOLLOUT, data={u32=..., u64=...}}) = 0
-# ...
-# epoll_wait(3, [{events=EPOLLOUT, ...}], 3, -1) = 3
-# epoll_ctl(3, EPOLL_CTL_MOD, 4, {events=EPOLLIN, ...}) = 0
-# ...
-# epoll_wait(3, [{events=EPOLLIN, ...}], 3, -1) = 1
-# recvfrom(5, "HTTP/1.1 200 OK\r\n...", 4095, 0, NULL, NULL) = ...
-# recvfrom(5, "", 3959, 0, NULL, NULL)    = 0
+make build
+strace -e trace=epoll_create1,epoll_ctl,epoll_wait,connect,sendto,recvfrom ./epoll_http
 ```
 
-Stop the Go server in Terminal 1 with `Ctrl+C`.
+Look for `connect()` with `EINPROGRESS`, `EPOLL_CTL_ADD`, `epoll_wait()`, send/receive calls, and `EPOLL_CTL_MOD`. The syscall names shown by `strace` and whether it labels calls `send`/`recv` or `sendto`/`recvfrom` can vary by environment.
 
-#### ✅ Checkpoint
+## Scope and Limitations
 
-- [ ] Observed `connect` returning `-1 EINPROGRESS` immediately
-- [ ] Observed `epoll_wait(..., -1)` sleeping after switching all three sockets to `EPOLLIN`, then waking once per second as responses arrive
+- The example is limited to plain HTTP on `127.0.0.1`. It does not cover DNS, TLS, or complete HTTP header parsing.
+- It uses `Connection: close` and treats the connection closing as the end of the response. A general HTTP client must parse headers and follow rules such as `Content-Length`.
+- It uses the default Level-Triggered mode. With Edge-Triggered mode, each readiness notification must be handled by reading or writing until `EAGAIN`.
+- This example uses readiness notifications. `epoll` itself does not read data or automatically resume C code.
 
----
+## From Network Reception to `recv()`
 
-## Trade-offs and Edge Cases
+This section follows a common Linux receive path from the NIC to an application buffer. The exact order and CPU assignment depend on the NIC, driver, and kernel configuration. In particular, the interrupt handler does not perform the entire TCP/IP processing path.
 
-1. **Level-Triggered (LT) vs Edge-Triggered (ET)**:
-   - `epoll_http.c` uses default LT mode. If you add `EPOLLET`, each wakeup must drain `recv()` / `send()` all the way until `EAGAIN` (this example already loops until `EAGAIN`, which is ET-safe).
-2. **`getaddrinfo()` and TLS Caveats**:
-   - This workshop targets `127.0.0.1` over plain HTTP. Standard glibc `getaddrinfo()` is **synchronous/blocking** and would stall the single-threaded event loop (real C apps use `c-ares` or worker threads), and TLS adds OpenSSL's `SSL_ERROR_WANT_READ` / `WANT_WRITE` state machine.
-3. **Call `EPOLL_CTL_DEL` Before `close(fd)`**:
-   - Linux `epoll` monitors the underlying kernel `struct file`, not the integer `fd`. If another descriptor duplicated via `dup()`/`fork()` still references that `struct file`, `close(fd)` alone does not remove it from `epoll`. Calling `EPOLL_CTL_DEL` first—as `finish_req()` does—avoids stale events.
-
----
-
-## What you learned
-
-- Why blocking I/O ties up an OS thread and stack per waiting request, while `O_NONBLOCK` + heap-allocated `struct HttpReq` consumes zero threads while waiting
-- How `epoll_ctl(ADD)` attaches `ep_poll_callback` to the socket's wait queue, and how arriving packets populate `rdllist` and wake `eventpoll.wq`
-- How `epoll_wait()` returns `events[i].data.ptr` so user space can resume the exact heap state machine (`step_req()`)
-- How a single OS thread (`Threads: 1`) completes `/fake1/3`, `/fake1/1`, and `/fake1/2` concurrently in ~3s instead of ~6s
-
----
-
-## Troubleshooting
-
-| Symptom                                      | Cause                                                             | Fix                                                                                  |
-| :------------------------------------------- | :---------------------------------------------------------------- | :----------------------------------------------------------------------------------- |
-| `sys/epoll.h: No such file or directory`     | Building on macOS or another non-Linux OS                         | `epoll` is Linux-only; build and run inside a Linux host, WSL2, or a Linux container |
-| `connect: Connection refused`                | Go server is not running or port `18080` is busy                  | Use `make run` or verify port `18080` is free                                        |
-| Requests take ~6s (`3 + 1 + 2`) sequentially | `O_NONBLOCK` is not enabled, causing `recv()` to block the thread | Check that `fcntl(fd, F_SETFL, flags \| O_NONBLOCK)` succeeded                       |
-
----
-
-## Cleanup
-
-Remove the compiled `epoll_http` and `server/fake_server` binaries:
-
-```bash
-cd software/assets/epoll
-make clean
-# Expected output:
-# rm -f epoll_http server/fake_server
+```text
+Packet arrives from the network
+  ↓
+NIC receives it and uses DMA to write it into an RX buffer in host memory
+  ↓ completion is reported through an RX descriptor
+Hardware interrupt (IRQ)
+  ↓ driver checks device state, masks/acknowledges the IRQ, and schedules NAPI
+NAPI poll (usually softirq; can use a dedicated kernel thread if configured)
+  ↓ processes RX descriptors and passes packets to the network stack
+Ethernet → IP → TCP
+  ↓ IP/TCP checks, connection lookup, TCP ordering and reassembly
+Receive queue for the target TCP socket (kernel memory)
+  ↓ socket becomes readable
+epoll records a ready event and wakes a thread blocked in epoll_wait()
+  ↓ epoll_wait() returns event information to user space
+recv(fd, app_buffer, ...)
+  ↓ recv() syscall transfers available socket data into app_buffer in user space
+Application reads the received bytes
 ```
 
----
+### 1. NIC and Network Driver
+
+When a NIC (Network Interface Card) receives an Ethernet frame, it typically uses DMA (Direct Memory Access) to write the frame into an RX buffer in host memory. RX queue descriptors communicate information such as the buffer location, length, and completion status between the NIC and driver. The first destination is therefore a kernel-managed receive buffer, not an array in the application.
+
+The Network Driver handles the NIC-specific receive queues and descriptors. When it learns that reception has completed, it is notified by an interrupt and checks the device state. To avoid excessive per-packet interrupt work under load, common Linux drivers schedule NAPI and process received packets in batches.
+
+### 2. Interrupts and NAPI / softirq
+
+A NIC IRQ (hardware interrupt) tells a CPU that the receive queue has work to process. The IRQ handler typically checks device state, masks or acknowledges the interrupt, schedules NAPI processing, and returns quickly. It is not designed to perform all TCP/IP processing for every packet inside the hard interrupt handler.
+
+The scheduled NAPI poll checks RX descriptors and passes received packets to the network stack. It usually runs in softirq (software interrupt) context, though threaded NAPI can run in a kernel thread. NIC interrupt coalescing and busy polling are also possible, so there is not necessarily one IRQ for every packet.
+
+### 3. The TCP/IP Protocol Stack and the Socket Receive Queue
+
+The TCP/IP protocol stack is kernel code that processes packets according to the rules of each network layer. At a high level, after link-layer processing, IP checks the destination and IP packet, and TCP matches the packet to a connection and port. TCP uses sequence numbers to put data in order, handle retransmissions and reassemble segments, then provides the application with an ordered byte stream.
+
+Once the target TCP socket is identified, received data is queued in kernel memory for that socket. The queue does not contain the application's `response` array; it contains packet and socket buffers managed by the kernel. When data is available to read, the socket becomes readable.
+
+### 4. From `epoll_wait()` Wakeup to `recv()`
+
+Registering a socket with `epoll_ctl()` lets the kernel report when that socket becomes readable. When it does, epoll records a ready event and wakes a thread sleeping in `epoll_wait()`. Internally, readiness is propagated through wait queues and callbacks, but the driver does not call the application's `recv()` function.
+
+`epoll_wait()` returns event information saying “this file descriptor is readable now.” It does not return the response body. In this sample, `events[i].data.ptr` identifies the `Request *`, and then `handle_event()` calls `recv(request->fd, request->response + request->received_bytes, ...)`.
+
+`recv()` is a system call made by user space. The kernel takes available bytes from the socket receive queue, copies them into the user-space buffer supplied by the caller, and returns the number of bytes copied. The full response may not be available in one call, so the sample updates `received_bytes`; on `EAGAIN`, it keeps the partial data and waits for another `EPOLLIN` event.
+
+### 5. Relationship Between Syscalls and Hardware Interrupts
+
+Syscalls and hardware interrupts are separate entry paths. `epoll_wait()` and `recv()` are requests made by the application to the kernel. A NIC IRQ is an asynchronous notification from a device to a CPU. The IRQ path advances packet processing; once the socket becomes readable, `epoll_wait()` returns, and then the application calls `recv()` to obtain the data.
+
+If data is already in the receive queue, `epoll_wait()` may return immediately without sleeping. Configurations such as NAPI busy polling can also advance packet processing without waiting for an interrupt. The diagram shows a common interrupt-driven path, not the only possible one.
+
+## Summary
+
+1. `O_NONBLOCK` prevents socket operations from waiting.
+2. `epoll_ctl` registers the file descriptors and events to watch.
+3. `epoll_wait` returns ready file descriptors and their `data.ptr` values.
+4. The application advances saved state, then returns to wait if it cannot make more progress yet.
 
 ## References
 
-- [Linux Programmer's Manual: epoll(7)](https://man7.org/linux/man-pages/man7/epoll.7.html)
-- [Linux Programmer's Manual: epoll_ctl(2)](https://man7.org/linux/man-pages/man2/epoll_ctl.2.html)
-- [Linux Programmer's Manual: epoll_wait(2)](https://man7.org/linux/man-pages/man2/epoll_wait.2.html)
-- [Linux Programmer's Manual: connect(2) — EINPROGRESS](https://man7.org/linux/man-pages/man2/connect.2.html)
+- [epoll(7)](https://man7.org/linux/man-pages/man7/epoll.7.html)
+- [epoll_ctl(2)](https://man7.org/linux/man-pages/man2/epoll_ctl.2.html)
+- [epoll_wait(2)](https://man7.org/linux/man-pages/man2/epoll_wait.2.html)
+- [connect(2)](https://man7.org/linux/man-pages/man2/connect.2.html)
+- [Linux Kernel Documentation: NAPI](https://docs.kernel.org/networking/napi.html)
+- [Linux Kernel Documentation: Scaling in the Linux Networking Stack](https://docs.kernel.org/networking/scaling.html)
+- [recv(2)](https://man7.org/linux/man-pages/man2/recv.2.html)
