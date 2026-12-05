@@ -9,250 +9,216 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
-#include <time.h>
 #include <unistd.h>
 
-#define SERVER_IP   "127.0.0.1"
+#define SERVER_IP "127.0.0.1"
 #define SERVER_PORT 18080
-#define MAX_REQS    3
+#define REQUEST_COUNT 3
+#define RESPONSE_SIZE 4096
 
-enum State { ST_CONNECTING, ST_WRITING, ST_READING, ST_DONE };
+/* Each request keeps its progress here while the program handles other sockets. */
+enum RequestState { CONNECTING, WRITING, READING, DONE };
 
-struct HttpReq {
-    int fd;
-    const char *path;
-    enum State state;
-    char send_buf[256];
-    size_t send_len;
-    size_t send_off;
-    char recv_buf[4096];
-    size_t recv_len;
-    int wakeups;
-    int yields;
+struct Request {
+    int fd;                         /* Socket for this request. */
+    const char *path;               /* URL path sent to the test server. */
+    enum RequestState state;        /* What to do when this socket is ready. */
+    char message[256];              /* HTTP request to send. */
+    size_t message_length;          /* Number of bytes in message. */
+    size_t sent_bytes;              /* Number of bytes already sent. */
+    char response[RESPONSE_SIZE];  /* Bytes received so far, plus '\0'. */
+    size_t received_bytes;          /* Number of response bytes stored. */
 };
 
-static long elapsed_ms(const struct timespec *start) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (now.tv_sec - start->tv_sec) * 1000L +
-           (now.tv_nsec - start->tv_nsec) / 1000000L;
+static void fail(const char *operation)
+{
+    perror(operation);              /* perror prints operation and current errno. */
+    exit(EXIT_FAILURE);
 }
 
-static void print_process_threads(void) {
-    FILE *fp = fopen("/proc/self/status", "r");
-    if (!fp) {
-        return;
+static struct Request *start_request(int epoll_fd, const char *path)
+{
+    struct Request *request = calloc(1, sizeof(*request));
+    if (request == NULL) {
+        fail("calloc");
     }
-    char line[256];
-    while (fgets(line, sizeof(line), fp)) {
-        if (strncmp(line, "Threads:", 8) == 0) {
-            printf("Process %s", line);
-            break;
+
+    request->path = path;
+    request->fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (request->fd == -1) {
+        fail("socket");
+    }
+
+    /* Make connect(), send(), and recv() return instead of waiting for the network. */
+    int flags = fcntl(request->fd, F_GETFL, 0);
+    if (flags == -1 || fcntl(request->fd, F_SETFL, flags | O_NONBLOCK) == -1) {
+        fail("fcntl");
+    }
+
+    struct sockaddr_in address = {0};
+    address.sin_family = AF_INET;                 /* IPv4 address follows. */
+    address.sin_port = htons(SERVER_PORT);        /* Store port in network byte order. */
+    if (inet_pton(AF_INET, SERVER_IP, &address.sin_addr) != 1) {
+        fprintf(stderr, "invalid server address\n");
+        exit(EXIT_FAILURE);
+    }
+
+    /* A nonblocking connect may still be in progress when connect() returns. */
+    if (connect(request->fd, (struct sockaddr *)&address, sizeof(address)) == -1) {
+        if (errno != EINPROGRESS) {
+            fail("connect");
         }
+        request->state = CONNECTING;
+    } else {
+        request->state = WRITING;                 /* Connection completed immediately. */
     }
-    fclose(fp);
+
+    int length = snprintf(request->message, sizeof(request->message),
+                          "GET %s HTTP/1.1\r\nHost: %s:%d\r\n"
+                          "Connection: close\r\n\r\n",
+                          path, SERVER_IP, SERVER_PORT);
+    if (length < 0 || (size_t)length >= sizeof(request->message)) {
+        fprintf(stderr, "HTTP request is too long\n");
+        exit(EXIT_FAILURE);
+    }
+    request->message_length = (size_t)length;
+
+    /* epoll returns this pointer with the event, identifying the request to resume. */
+    struct epoll_event event = {0};
+    event.events = EPOLLOUT;                     /* First wait until the socket can write. */
+    event.data.ptr = request;
+    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, request->fd, &event) == -1) {
+        fail("epoll_ctl ADD");
+    }
+
+    return request;
 }
 
-static void finish_req(int epfd, struct HttpReq *req, int *active, const char *err_msg) {
-    epoll_ctl(epfd, EPOLL_CTL_DEL, req->fd, NULL);
-    close(req->fd);
-    req->state = ST_DONE;
-    (*active)--;
-    if (err_msg) {
-        fprintf(stderr, "[error] %s: %s\n", req->path, err_msg);
-    }
+static void close_request(int epoll_fd, struct Request *request, int *active)
+{
+    /* Remove the socket from epoll before closing it. */
+    (void)epoll_ctl(epoll_fd, EPOLL_CTL_DEL, request->fd, NULL);
+    close(request->fd);
+    request->state = DONE;
+    (*active)--;                                 /* One fewer request remains. */
 }
 
-static struct HttpReq *start_get(int epfd, const char *path) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        perror("socket");
-        exit(1);
-    }
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-        perror("fcntl(O_NONBLOCK)");
-        exit(1);
-    }
+static void handle_event(int epoll_fd, struct epoll_event event, int *active)
+{
+    struct Request *request = event.data.ptr;    /* Recover the request saved at ADD. */
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(SERVER_PORT);
-    if (inet_pton(AF_INET, SERVER_IP, &addr.sin_addr) != 1) {
-        fprintf(stderr, "inet_pton failed\n");
-        exit(1);
-    }
-
-    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
-    if (rc < 0 && errno != EINPROGRESS) {
-        perror("connect");
-        exit(1);
-    }
-
-    /* Allocate continuation state on the heap; no thread is bound to this request. */
-    struct HttpReq *req = calloc(1, sizeof(*req));
-    if (!req) {
-        perror("calloc");
-        exit(1);
-    }
-    req->fd = fd;
-    req->path = path;
-    req->state = (rc == 0) ? ST_WRITING : ST_CONNECTING;
-    int n = snprintf(req->send_buf, sizeof(req->send_buf),
-                     "GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",
-                     path, SERVER_IP, SERVER_PORT);
-    req->send_len = (size_t)n;
-
-    struct epoll_event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.events = EPOLLOUT;
-    ev.data.ptr = req; /* Kernel stores our heap pointer and returns it on wakeup. */
-    if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev) < 0) {
-        perror("epoll_ctl(ADD)");
-        exit(1);
-    }
-    printf("[start]  %-14s fd=%d ptr=%p (%s)\n",
-           req->path, req->fd, (void *)req,
-           (req->state == ST_CONNECTING) ? "EINPROGRESS -> wait EPOLLOUT" : "connected -> wait EPOLLOUT");
-    return req;
-}
-
-static void handle_write(int epfd, struct HttpReq *req, int *active, const struct timespec *t0) {
-    while (req->send_off < req->send_len) {
-        ssize_t n = send(req->fd, req->send_buf + req->send_off, req->send_len - req->send_off, 0);
-        if (n > 0) {
-            req->send_off += (size_t)n;
-            continue;
+    if (request->state == CONNECTING) {
+        int socket_error = 0;
+        socklen_t length = sizeof(socket_error);
+        /* Writable means connect finished; SO_ERROR tells whether it succeeded. */
+        if (getsockopt(request->fd, SOL_SOCKET, SO_ERROR,
+                       &socket_error, &length) == -1) {
+            fail("getsockopt");
         }
-        if (n < 0 && errno == EINTR) {
-            continue;
+        if (socket_error != 0) {
+            errno = socket_error;                /* Make perror show the connect error. */
+            fail("connect completion");
         }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            req->yields++;
-            printf("[%4ldms] %-14s send EAGAIN -> yield\n", elapsed_ms(t0), req->path);
-            return;
-        }
-        finish_req(epfd, req, active, strerror(errno));
-        return;
+        request->state = WRITING;
     }
 
-    req->state = ST_READING;
-    struct epoll_event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.events = EPOLLIN;
-    ev.data.ptr = req;
-    if (epoll_ctl(epfd, EPOLL_CTL_MOD, req->fd, &ev) < 0) {
-        finish_req(epfd, req, active, strerror(errno));
-        return;
-    }
-    printf("[%4ldms] %-14s sent GET -> switched to EPOLLIN (yield to loop)\n",
-           elapsed_ms(t0), req->path);
-}
-
-static void handle_read(int epfd, struct HttpReq *req, int *active, const struct timespec *t0) {
-    for (;;) {
-        size_t space = sizeof(req->recv_buf) - 1 - req->recv_len;
-        if (space == 0) {
-            finish_req(epfd, req, active, "response buffer full");
-            return;
-        }
-        ssize_t n = recv(req->fd, req->recv_buf + req->recv_len, space, 0);
-        if (n > 0) {
-            req->recv_len += (size_t)n;
-            req->recv_buf[req->recv_len] = '\0';
-            continue;
-        }
-        if (n == 0) {
-            const char *body = strstr(req->recv_buf, "\r\n\r\n");
-            body = body ? body + 4 : req->recv_buf;
-            printf("[%4ldms] %-14s DONE (wakeups=%d, yields=%d) body=%s",
-                   elapsed_ms(t0), req->path, req->wakeups, req->yields, body);
-            if (req->recv_len == 0 || req->recv_buf[req->recv_len - 1] != '\n') {
-                printf("\n");
-            }
-            finish_req(epfd, req, active, NULL);
-            return;
-        }
-        if (errno == EINTR) {
-            continue;
-        }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            req->yields++;
-            printf("[%4ldms] %-14s recv EAGAIN (buffered=%zuB) -> yield to epoll_wait\n",
-                   elapsed_ms(t0), req->path, req->recv_len);
-            return;
-        }
-        finish_req(epfd, req, active, strerror(errno));
-        return;
-    }
-}
-
-static void step_req(int epfd, struct HttpReq *req, uint32_t events, int *active, const struct timespec *t0) {
-    req->wakeups++;
-    if (req->state == ST_CONNECTING) {
-        int so_err = 0;
-        socklen_t len = sizeof(so_err);
-        if (getsockopt(req->fd, SOL_SOCKET, SO_ERROR, &so_err, &len) < 0 || so_err != 0) {
-            finish_req(epfd, req, active, strerror(so_err ? so_err : errno));
-            return;
-        }
-        req->state = ST_WRITING;
-    }
-    if (req->state == ST_WRITING && (events & (EPOLLOUT | EPOLLERR | EPOLLHUP))) {
-        handle_write(epfd, req, active, t0);
-        return;
-    }
-    if (req->state == ST_READING && (events & (EPOLLIN | EPOLLERR | EPOLLHUP))) {
-        handle_read(epfd, req, active, t0);
-    }
-}
-
-int main(void) {
-    int epfd = epoll_create1(EPOLL_CLOEXEC);
-    if (epfd < 0) {
-        perror("epoll_create1");
-        return 1;
-    }
-
-    print_process_threads();
-
-    struct timespec t0;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-
-    const char *paths[MAX_REQS] = {"/fake1/3", "/fake1/1", "/fake1/2"};
-    struct HttpReq *reqs[MAX_REQS];
-    for (int i = 0; i < MAX_REQS; i++) {
-        reqs[i] = start_get(epfd, paths[i]);
-    }
-
-    int active = MAX_REQS;
-    struct epoll_event events[MAX_REQS];
-    while (active > 0) {
-        int n = epoll_wait(epfd, events, MAX_REQS, -1);
-        if (n < 0) {
-            if (errno == EINTR) {
+    if (request->state == WRITING) {
+        while (request->sent_bytes < request->message_length) {
+            /* send() may accept only part of the message, so remember the offset. */
+            ssize_t count = send(request->fd,
+                                 request->message + request->sent_bytes,
+                                 request->message_length - request->sent_bytes, 0);
+            if (count > 0) {
+                request->sent_bytes += (size_t)count;
                 continue;
             }
-            perror("epoll_wait");
-            break;
+            if (count == -1 && errno == EINTR) {
+                continue;                        /* Retry if a signal interrupted send(). */
+            }
+            if (count == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                return;                          /* Wait for the next writable event. */
+            }
+            fail("send");
         }
-        for (int i = 0; i < n; i++) {
-            /* Resume the exact continuation pointer returned by the kernel. */
-            struct HttpReq *req = (struct HttpReq *)events[i].data.ptr;
-            step_req(epfd, req, events[i].events, &active, &t0);
+
+        request->state = READING;
+        event.events = EPOLLIN;                  /* Now wait for response bytes. */
+        event.data.ptr = request;
+        if (epoll_ctl(epoll_fd, EPOLL_CTL_MOD, request->fd, &event) == -1) {
+            fail("epoll_ctl MOD");
+        }
+        return;                                  /* Let the loop handle other requests. */
+    }
+
+    if (request->state == READING) {
+        for (;;) {
+            size_t space = sizeof(request->response) - 1 - request->received_bytes;
+            if (space == 0) {
+                fprintf(stderr, "%s: response is too large\n", request->path);
+                exit(EXIT_FAILURE);
+            }
+
+            /* Read available bytes; zero means the server closed the connection. */
+            ssize_t count = recv(request->fd,
+                                 request->response + request->received_bytes,
+                                 space, 0);
+            if (count > 0) {
+                request->received_bytes += (size_t)count;
+                request->response[request->received_bytes] = '\0';
+                continue;
+            }
+            if (count == 0) {
+                const char *body = strstr(request->response, "\r\n\r\n");
+                printf("%s: %s", request->path, body ? body + 4 : request->response);
+                close_request(epoll_fd, request, active);
+                return;
+            }
+            if (errno == EINTR) {
+                continue;                        /* Retry if a signal interrupted recv(). */
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return;                          /* Keep saved bytes; wait for more. */
+            }
+            fail("recv");
+        }
+    }
+}
+
+int main(void)
+{
+    int epoll_fd = epoll_create1(0);              /* Create the event collection. */
+    if (epoll_fd == -1) {
+        fail("epoll_create1");
+    }
+
+    const char *paths[REQUEST_COUNT] = {
+        "/fake1/3", "/fake1/1", "/fake1/2"
+    };
+    struct Request *requests[REQUEST_COUNT];
+    for (int i = 0; i < REQUEST_COUNT; i++) {
+        requests[i] = start_request(epoll_fd, paths[i]);
+    }
+
+    int active = REQUEST_COUNT;
+    struct epoll_event events[REQUEST_COUNT];
+    while (active > 0) {
+        /* Sleep until at least one socket is ready; -1 means no timeout. */
+        int count = epoll_wait(epoll_fd, events, REQUEST_COUNT, -1);
+        if (count == -1) {
+            if (errno == EINTR) {
+                continue;                       /* A signal interrupted the wait. */
+            }
+            fail("epoll_wait");
+        }
+
+        for (int i = 0; i < count; i++) {
+            handle_event(epoll_fd, events[i], &active);
         }
     }
 
-    printf("Total elapsed: %ldms (all %d requests completed on 1 OS thread)\n",
-           elapsed_ms(&t0), MAX_REQS);
-
-    for (int i = 0; i < MAX_REQS; i++) {
-        if (reqs[i]->state != ST_DONE) {
-            close(reqs[i]->fd);
-        }
-        free(reqs[i]);
+    for (int i = 0; i < REQUEST_COUNT; i++) {
+        free(requests[i]);
     }
-    close(epfd);
-    return 0;
+    close(epoll_fd);
+    return EXIT_SUCCESS;
 }
