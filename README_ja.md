@@ -136,6 +136,8 @@ BBS の WS3〜WS7 は [開始状態生成ツール](tools/prepare_bbs.py) で別
   - チャネル、Fan-out、Worker Pool、Kafka、Retry/DLQ を実行可能な Go の例で比較。リファレンスカタログ — 必要なパターンから直接読めます
 - [セキュアコーディング Best Practices (Go)](./software/secure_coding_ja.md) — **中級**
   - SQL インジェクション、パストラバーサル、パスワードハッシュ、競合状態、情報漏洩防止など日常のコーディングで気をつけるべき作法を解説
+- [epoll と単一スレッド非同期実行の仕組み](./software/epoll_ja.md) — **中級**
+  - C で 3 本の HTTP GET を 1 本の OS スレッド（`Threads: 1`）で同時実行しながら、Linux `epoll` の待機キュー・起床・`ev.data.ptr` による継続再開の仕組みを理解する
 
 #### 上級
 

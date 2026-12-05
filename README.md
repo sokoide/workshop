@@ -146,6 +146,8 @@ within its level. Start with WS8 in the Software Architecture Beginner section.
   - Compare channels, fan-out, worker pools, Kafka, and retry/dead-letter queue patterns with runnable Go examples. Reference catalog — jump straight to the pattern you need.
 - [Secure Coding Best Practices (Go)](./software/secure_coding_en.md) — **Intermediate**
   - Prevent SQL injection, path traversal, password hashing mistakes, race conditions, and information leakage in everyday coding.
+- [How epoll and Single-Threaded Async Execution Work](./software/epoll_en.md) — **Intermediate**
+  - Trace Linux `epoll` wait queues, OS thread wakeup, `ev.data.ptr` continuations, and 3 concurrent HTTP GET requests running on 1 OS thread (`Threads: 1`) in C.
 
 #### Advanced
 
