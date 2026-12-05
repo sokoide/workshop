@@ -12,6 +12,7 @@ ASSETS = {
     'software/go_cache_patterns': 'software/assets/go_cache_patterns',
     'software/go_mq_patterns': 'software/assets/go_mq_patterns',
     'software/idempotency': 'software/assets/idempotency',
+    'software/epoll': 'software/assets/epoll',
     'infra/cache': 'infra/assets/redis_leaderboard',
     'infra/rate_limiting': 'infra/assets/rate_limiting',
     'infra/rabbitmq': 'infra/assets/rabbitmq_crypto',
