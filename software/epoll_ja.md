@@ -369,6 +369,23 @@ make clean
 4. 受信パケットは NIC（DMA）→ カーネル RX バッファ → Hard IRQ → NAPI（softirq）→ TCP/IP スタック → カーネル socket 受信キューの順に運ばれ、この段階ではまだアプリの配列には入らない。
 5. epoll はカーネル受信キューにデータが置かれた通知（readiness）だけをアプリへ返し、実際のユーザー空間バッファへの取り出しは `recv()` システムコールが行う。
 
+## 10,000 スレッドと 1 スレッド + epoll を比べる
+
+同じ localhost のテストサーバーへ 10,000 件の HTTP 要求を送り、2 つの待ち方を比べます。pthread 版は要求ごとにブロッキングスレッドを 1 本作り、epoll 版は 1 本の OS スレッドでノンブロッキング socket 群を監視します。どちらも接続を並行して開始し、応答本文を検査して成功数・経過時間・プロセスの peak RSS / VmSize を表示します。
+
+```bash
+cd software/assets/epoll
+make compare
+```
+
+10,000 件ではスレッドや fd の上限に達する環境があります。その場合は数を減らして試せます。
+
+```bash
+make compare COUNT=100
+```
+
+この比較は待ち時間の長い localhost デモで、実行時間は主にサーバーが各要求を待たせる 5 秒で決まります。結果は環境で変わり、実サービスで epoll が常に速いことを示すものではありません。pthread 版はブロッキングコードを簡潔に書け、CPU 処理を複数コアで並列化できます。epoll 版は接続ごとのスレッドスタックとスケジューリングを避けます。実行には Linux、GCC、Go、curl が必要です。
+
 ## 参考資料
 
 - [epoll(7)](https://man7.org/linux/man-pages/man7/epoll.7.html)

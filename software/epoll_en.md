@@ -368,6 +368,23 @@ make clean
 4. Incoming packets travel through NIC (DMA) -> kernel RX buffer -> Hard IRQ -> NAPI (softirq) -> TCP/IP stack -> kernel socket receive queue, without touching user-space arrays.
 5. `epoll` delivers readiness notifications only; the `recv()` system call is what copies bytes from the kernel socket queue into user space.
 
+## Comparing 10,000 Threads with One Thread + epoll
+
+This comparison sends 10,000 HTTP requests to the same localhost test server using two waiting models. The pthread version creates one blocking thread per request; the epoll version watches a group of nonblocking sockets from one OS thread. Both start connections concurrently, validate response bodies, and print the success count, elapsed time, and process peak RSS / VmSize.
+
+```bash
+cd software/assets/epoll
+make compare
+```
+
+Some environments cannot create 10,000 threads or file descriptors. Try a smaller count there:
+
+```bash
+make compare COUNT=100
+```
+
+This is a localhost demo with long waits; the server's five-second delay dominates elapsed time. Results vary by environment and do not show that epoll is always faster in production. pthreads keep blocking code simple and can run CPU work across cores. epoll avoids a thread stack and scheduling overhead for each connection. Run this comparison on Linux with GCC, Go, and curl available.
+
 ## References
 
 - [epoll(7)](https://man7.org/linux/man-pages/man7/epoll.7.html)
