@@ -1,6 +1,6 @@
 CC ?= gcc
 CFLAGS ?= -Wall -Wextra -Werror -std=c11 -O2
-COUNT ?= 10000
+COUNT ?= 1000
 
 .PHONY: all build build-server build-compare test run compare clean
 
