@@ -351,7 +351,7 @@ Before moving on, verify that you can answer these three questions in your own w
 
 ## Comparing 10,000 Threads with One Thread + epoll
 
-This comparison sends requests to the same localhost test server using blocking I/O and `epoll`. By default (`COUNT=10000`), it runs each program once, in sequence:
+This comparison sends requests to the same localhost test server using blocking I/O and `epoll`. The simulation described below uses `COUNT=10000`. The current default is `COUNT=1000`; pass `COUNT=10000` to reproduce the 10,000-request conditions. It runs each program once, in sequence:
 
 | Program         | What it does                                                                                                                    |
 | :-------------- | :------------------------------------------------------------------------------------------------------------------------------ |
@@ -371,7 +371,7 @@ This localhost demo has long waits and results vary by environment. It does not 
 
 ```bash
 cd software/assets/epoll
-make compare
+make compare COUNT=10000
 ```
 
 Some environments cannot create 10,000 threads or file descriptors. Try a smaller count there:

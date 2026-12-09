@@ -13,7 +13,7 @@
 #include <unistd.h>
 
 #ifndef COUNT
-#define COUNT 10000
+#define COUNT 1000
 #endif
 _Static_assert(COUNT > 0, "COUNT must be greater than zero");
 #define RESPONSE_SIZE 4096
