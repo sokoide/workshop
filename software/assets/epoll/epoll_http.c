@@ -36,14 +36,8 @@ static void fail(const char *operation)
     exit(EXIT_FAILURE);
 }
 
-static struct Request *start_request(int epoll_fd, const char *path)
+static void start_request(int epoll_fd, struct Request *request)
 {
-    struct Request *request = calloc(1, sizeof(*request));
-    if (request == NULL) {
-        fail("calloc");
-    }
-
-    request->path = path;
     request->fd = socket(AF_INET, SOCK_STREAM, 0);
     if (request->fd == -1) {
         fail("socket");
@@ -76,7 +70,7 @@ static struct Request *start_request(int epoll_fd, const char *path)
     int length = snprintf(request->message, sizeof(request->message),
                           "GET %s HTTP/1.1\r\nHost: %s:%d\r\n"
                           "Connection: close\r\n\r\n",
-                          path, SERVER_IP, SERVER_PORT);
+                          request->path, SERVER_IP, SERVER_PORT);
     if (length < 0 || (size_t)length >= sizeof(request->message)) {
         fprintf(stderr, "HTTP request is too long\n");
         exit(EXIT_FAILURE);
@@ -90,8 +84,6 @@ static struct Request *start_request(int epoll_fd, const char *path)
     if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, request->fd, &event) == -1) {
         fail("epoll_ctl ADD");
     }
-
-    return request;
 }
 
 static void close_request(int epoll_fd, struct Request *request, int *active)
@@ -191,12 +183,13 @@ int main(void)
         fail("epoll_create1");
     }
 
-    const char *paths[REQUEST_COUNT] = {
-        "/fake1/3", "/fake1/1", "/fake1/2"
+    struct Request requests[REQUEST_COUNT] = {
+        {.path = "/fake1/3"},
+        {.path = "/fake1/1"},
+        {.path = "/fake1/2"},
     };
-    struct Request *requests[REQUEST_COUNT];
     for (int i = 0; i < REQUEST_COUNT; i++) {
-        requests[i] = start_request(epoll_fd, paths[i]);
+        start_request(epoll_fd, &requests[i]);
     }
 
     int active = REQUEST_COUNT;
@@ -216,9 +209,6 @@ int main(void)
         }
     }
 
-    for (int i = 0; i < REQUEST_COUNT; i++) {
-        free(requests[i]);
-    }
     close(epoll_fd);
     return EXIT_SUCCESS;
 }
