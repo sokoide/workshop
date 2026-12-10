@@ -2,7 +2,7 @@
 
 > **⏱️ Time**: About 45 minutes
 > **🎯 Level**: Intermediate
-> **💻 Environment**: Linux, `gcc` or `clang`, Go 1.23+
+> **💻 Environment**: Linux, `gcc` or `clang`, Go 1.23+, and curl
 
 This workshop walks through a C program that waits for three HTTP requests at the same time on one OS thread. The goal is not to build a general HTTP client. It is to connect two layers into one clear story:
 
@@ -52,7 +52,7 @@ Async with epoll (1 thread, concurrent): ~3s
   t=3s: /fake1/3 reply arrives -> epoll_wait() returns -> recv() finishes
 ```
 
-To make this possible, the program does not keep a C call stack suspended while waiting. Instead, it stores what to do next (`state`) and how many bytes have been transferred (`sent_bytes`, `received_bytes`) inside `struct Request` on the heap, and continues from that struct whenever an event arrives.
+`main()` keeps one `struct Request` per request. Each entry stores the next action and the byte offsets, so an event can resume the request where it stopped.
 
 ```text
 main
@@ -67,54 +67,13 @@ main
 
 The code is [`epoll_http.c`](assets/epoll/epoll_http.c). Rather than reading top to bottom, learn the three `epoll` system calls first, then walk through the five parts of the program in order.
 
-### The Three epoll System Calls
+### Three epoll system calls
 
-This sample creates a monitoring instance with `epoll_create1()`, registers, modifies, and removes sockets with `epoll_ctl()`, and waits for ready sockets with `epoll_wait()`. These three system calls form the core `epoll` workflow.
-
-#### `epoll_create1()` — Create the Monitoring Instance
-
-```c
-int epoll_fd = epoll_create1(0);
-```
-
-- `epoll_create1()` creates an epoll instance inside the kernel to track monitored file descriptors (fds) and the events of interest for each one.
-- Passing `0` requests no optional flags. Passing `EPOLL_CLOEXEC` prevents the descriptor from being inherited across `exec`. This sample never calls `exec`, so `0` is enough.
-- On success, it returns a file descriptor representing the epoll instance (`epoll_fd`), which is later passed to `epoll_ctl()` and `epoll_wait()`.
-- On failure, it returns `-1` and sets `errno`.
-
-This call does not create a socket. It creates the kernel-side “container” used to monitor multiple sockets together.
-
-#### `epoll_ctl()` — Configure Which Sockets and Events to Monitor
-
-```c
-epoll_ctl(epoll_fd, EPOLL_CTL_ADD, request->fd, &event);
-```
-
-Reading the arguments left to right:
-
-1. `epoll_fd`: the epoll instance to update.
-2. `EPOLL_CTL_ADD`: add a new file descriptor to the monitored set.
-3. `request->fd`: the socket to monitor.
-4. `&event`: which conditions to watch for and what user value to return with each notification.
-
-Here, `event.events = EPOLLOUT` asks for a notification when the socket becomes writable, and `event.data.ptr = request` associates the event with its `Request` struct. Once the connection finishes and the HTTP request is sent, `EPOLL_CTL_MOD` switches monitoring to `EPOLLIN` (readable). When the response finishes, `EPOLL_CTL_DEL` removes the socket from monitoring, passing `NULL` as the fourth argument.
-
-The call returns `0` on success and `-1` on failure. This sample prints the error with `perror()` and exits on failure.
-
-#### `epoll_wait()` — Wait for Ready Events
-
-```c
-int count = epoll_wait(epoll_fd, events, REQUEST_COUNT, -1);
-```
-
-1. `epoll_fd`: the epoll instance to wait on.
-2. `events`: the user-space array where the kernel writes ready events.
-3. `REQUEST_COUNT`: maximum number of events the array can hold.
-4. `-1`: no timeout; sleep until at least one registered event becomes ready.
-
-When events are ready, `epoll_wait()` returns their count, and the loop processes `events[0]` through `events[count - 1]`. Each `events[i].events` contains the ready flags (such as `EPOLLIN`), and `events[i].data.ptr` is the `Request *` stored at registration. That links each ready socket back to its application state.
-
-On error, it returns `-1`. If a signal interrupted the wait (`EINTR`), the loop retries; other errors terminate the program.
+| Call | Role in this client |
+| --- | --- |
+| `epoll_create1(0)` | Creates the monitoring fd passed to the other two calls. |
+| `epoll_ctl()` | Adds a socket (ADD), switches interest from writable to readable (MOD), and removes the registration on completion (DEL). |
+| `epoll_wait()` | Fills an array with events for ready sockets and returns the number of entries. |
 
 ### Program Flow (1–5)
 
@@ -135,7 +94,7 @@ The state tells `handle_event()` what to do next when an event fires:
 
 #### 2. `start_request()` — Register a Socket
 
-1. `calloc()` allocates a `Request` on the heap so its state and buffers outlive the function call while waiting for events.
+1. Take the address of the corresponding `Request` in the array owned by `main()`.
 2. `socket()` creates a TCP socket.
 3. `fcntl()` sets `O_NONBLOCK`. From this point on, `connect()`, `send()`, and `recv()` return immediately instead of putting the thread to sleep when they cannot proceed right away.
 4. If `connect()` returns `-1` with `errno == EINPROGRESS`, the TCP handshake is underway in the background, so the code records `CONNECTING`. This is normal for nonblocking `connect()`.
@@ -161,7 +120,7 @@ The final `-1` in `epoll_wait(epoll_fd, events, REQUEST_COUNT, -1)` disables the
 
 #### 5. Cleanup
 
-When a response finishes, `close_request()` removes the socket with `EPOLL_CTL_DEL` and closes it. After all requests finish, `main()` frees each `Request` and closes `epoll_fd`.
+When a response finishes, `close_request()` removes the socket with `EPOLL_CTL_DEL` and closes it. After all requests finish, `main()` closes `epoll_fd`.
 
 ## Observe the Behavior
 
@@ -242,104 +201,11 @@ For many software engineers, this part feels mysterious because data crosses int
 [User Space: struct Request.response]  ── Bytes finally reach your C array
 ```
 
-### 1. NIC and Network Driver — What the Driver Actually Does
+Read the diagram from top to bottom in three stages.
 
-A **device driver** is not a user application or separate daemon—it is **hardware-specific control code running inside the OS kernel**. Because the core OS cannot know the register layout of every NIC (Network Interface Card) model on the market, the driver bridges vendor hardware differences to the kernel's generic networking layer.
-
-Before a single packet arrives, the driver has to set up the landing zone:
-
-1. **Preparing RX buffers and descriptors (RX descriptor ring)**: At initialization and during operation, the driver allocates receive buffers (**RX buffers**) in kernel memory and registers empty buffers in a ring-shaped descriptor table (**RX descriptor ring**) holding each buffer's address, length, and ownership state, then points the NIC to that table.
-2. **DMA (Direct Memory Access)**: When an Ethernet frame arrives off the wire, the NIC does not interrupt the CPU to copy bytes one by one. Instead, it follows the RX descriptors populated by the driver and uses **DMA to write the frame directly into the registered kernel RX buffer**, updating the descriptor with completion status and frame length.
-
-So the first destination in memory is never your application's array—it is a kernel-managed RX buffer pre-allocated by the driver. Once notified, the driver:
-
-- Checks the RX descriptors to see which buffers received new frames.
-- Wraps each frame in the kernel's standard packet structure (`sk_buff`, often called `skb`) and passes it up to the network stack.
-- Replenishes the ring with fresh empty RX buffers for future packets.
-
-### 2. Interrupts and NAPI / softirq — Why Processing Splits into Two Halves
-
-A **hardware interrupt (Hard IRQ)** is a notification from a device to a CPU saying: **“Pause whatever instruction stream you are running right now and jump to the kernel's registered IRQ handler.”** It is the hardware-initiated counterpart to a system call.
-
-Why not run the entire TCP/IP stack directly inside that Hard IRQ handler?
-
-Hard IRQ context has strict constraints. While the handler is running, normal tasks cannot be scheduled on that CPU, and interrupt context cannot sleep. How interrupts are masked or nested depends on the device and kernel configuration; other CPUs do not necessarily stop. Still, on a fast link, handling an interrupt and doing heavy work for every packet can leave that CPU too little time for normal tasks. When interrupt handling prevents later receive processing and applications from making progress, this condition is called **receive livelock**.
-
-To avoid that, common Linux network drivers split reception into two parts: the IRQ handler schedules receive polling (**NAPI poll**), and the poll function processes packets later. **NAPI** is the mechanism that manages this receive polling.
-
-1. **Top Half — Hard IRQ handler (runs in microseconds)**:
-   - Confirms the NIC has received work, **temporarily masks (disables) further receive IRQs** from that NIC, adds the device to the CPU's NAPI poll list, and exits immediately.
-2. **Bottom Half — NAPI poll (usually `softirq`, or a dedicated kernel thread with threaded NAPI)**:
-   - At a safe point right after the Hard IRQ finishes, the kernel runs the NAPI poll loop (typically in `NET_RX_SOFTIRQ` context).
-   - The poll loop processes up to a bounded **budget** of RX descriptors in a batch, passes packets up to the network stack, and refills empty RX buffers.
-   - Once the queue is drained, it re-enables the NIC's receive interrupts.
-
-Because drivers batch packets while interrupts are masked—and NICs also support **interrupt coalescing** or **busy polling**—there is not necessarily one Hard IRQ per packet.
-
-### 3. The TCP/IP Protocol Stack — Turning Packets Back into a Byte Stream
-
-The **TCP/IP protocol stack** is the set of kernel routines that validate each network layer, strip off framing headers (decapsulation), and turn discrete packets back into the byte stream your application reads.
-
-Inside an RX buffer, an incoming frame looks like nested envelopes created by the sender:
-
-```text
-+-----------------+-----------+------------+------------------------------------+
-| Ethernet Header | IP Header | TCP Header | Payload (HTTP response bytes)      |
-+-----------------+-----------+------------+------------------------------------+
-  L2: MAC / Type    L3: IP      L4: Ports    Bytes the app wants from recv()
-```
-
-The kernel strips these layers from the bottom up:
-
-1. **L2 (Ethernet layer)**: Checks MAC addressing/frame validity and EtherType (e.g., IPv4), strips the Ethernet header, and hands the payload to IP.
-2. **L3 (IP layer)**: Verifies destination IP, header length, and checksum, sees that the inner protocol is TCP, strips the IP header, and passes the segment to TCP.
-3. **L4 (TCP layer)**:
-   - **Socket lookup**: Uses the 4-tuple `(source IP, source port, destination IP, destination port)` to identify the kernel TCP socket for the packet. In the C code, `request->fd` is a process-local file descriptor that refers to its socket through the process's file-descriptor table; the 4-tuple is not the fd itself.
-   - **Ordering and reliability**: Packets can arrive out of order, fragmented, or duplicated, or require acknowledgment. TCP uses sequence numbers to reorder segments, discard duplicates, drive ACK/retransmission state, and strip the TCP header.
-   - **Queuing payload data**: The decapsulated payload (for example, a kernel-managed buffer such as an `skb` pointing to `HTTP/1.1 200 OK\r\n...`) is appended to that **TCP socket's receive queue** in kernel memory. The stack does not necessarily copy payload bytes from the RX buffer into a fresh buffer at every layer; it often adjusts header pointers and defers the actual byte copy into user space until `recv()`.
-
-Thanks to this layer, discrete packets arriving off the wire become a clean, ordered byte stream for the application.
-
-### 4. Where Data Lives During Interrupts and How the App Retrieves It
-
-This is the single biggest point of confusion: **interrupt handlers and softirqs do NOT write bytes into your `request->response` array.**
-
-At the moment a Hard IRQ or softirq runs, there is no guarantee your process is even on the CPU (another process might be running, or your thread may be asleep inside `epoll_wait()`). An interrupt handler therefore cannot safely dereference a user-space virtual address like `request->response`.
-
-Instead, data advances through **four handoff stages**. Stages 1–3 update kernel buffer ownership and readiness state; the copy into user space happens at stage 4 (`recv()`).
-
-| Stage                  | Who runs and in what context       | Kernel/User location               | What is tracked or written                                                 |
-| :--------------------- | :--------------------------------- | :--------------------------------- | :------------------------------------------------------------------------- |
-| 1. Packet arrival      | NIC (DMA)                          | Kernel **RX buffer**               | Full raw Ethernet frame                                                    |
-| 2. Stack processing    | NAPI poll / softirq (kernel)       | Kernel **socket receive queue**    | Kernel buffers (`skb`, etc.) with headers stripped and TCP payload ordered |
-| 3. Wakeup notification | Socket -> epoll callback (softirq) | Kernel **epoll ready list**        | Reference to the ready interest-list entry (no payload bytes)              |
-| 4. Data retrieval      | App thread (`recv()` syscall)      | User-space **`request->response`** | HTTP response bytes copied out of the kernel socket receive queue          |
-
-Tracing stages 3 and 4 against `epoll_http.c` connects the whole mechanism:
-
-1. **Pre-wiring (`epoll_ctl`)**: In `start_request()`, `EPOLL_CTL_ADD` registers `request->fd`, the watched events, and `event.data.ptr` (`Request *`) in the epoll instance's **interest list**, and sets up a callback for readiness changes on the socket's wait queue. After sending, `EPOLL_CTL_MOD` changes the event mask on that registered item to `EPOLLIN`.
-2. **Socket becomes readable (callback -> `epoll_wait`)**: Once stage 2 queues data onto the socket's receive queue, the kernel invokes that callback, places the matching interest-list item onto the **ready list**, and wakes the thread sleeping in `epoll_wait()`. The driver never calls your `recv()` function.
-3. **`epoll_wait()` returns event state + saved `data.ptr`**: `epoll_wait()` copies into `events[]` **the ready condition (`EPOLLIN`) along with the `data.ptr` (`Request *`) stored on the interest list when you registered**. The HTTP bytes are still sitting in the kernel's socket receive queue.
-4. **Copying to user space (`recv`)**: Your woken thread calls `recv(request->fd, request->response + request->received_bytes, space, 0)`. Inside that system call, the kernel copies available bytes from the socket receive queue into `request->response` and releases them from the kernel queue. If `recv()` returns `EAGAIN`, the kernel queue is empty for now, so the client keeps `received_bytes` and goes back to `epoll_wait()`.
-
-> **💡 Typical API Models (Readiness vs. Completion)**: Usage patterns like Linux `epoll`—where the kernel notifies you that a descriptor is ready and the application performs `recv()`/`send()`—are known as the **Readiness model**. By contrast, patterns like Windows IOCP or IO U-Ring (officially written `io_uring` on Linux) read/write submissions—where you submit an I/O request up front and receive completion notifications via a completion queue—are known as the **Completion model**.
->
-> **What “Ring” Means in IO U-Ring**: `io_uring` is named after ring buffers shared between user space and kernel space. The application places I/O requests in the Submission Queue (SQ), and the kernel records results in the Completion Queue (CQ). These rings are mapped into user space, but they are shared with the kernel rather than being user-mode-only rings. `io_uring` can also report poll-operation results through its completion queue.
-
-### 5. Relationship Between Syscalls and Hardware Interrupts
-
-Both **system calls** and **hardware interrupts** enter the kernel, but they come from opposite directions and run under opposite rules:
-
-| Aspect            | System Call (e.g. `epoll_ctl`, `epoll_wait`, `recv`)   | Hardware Interrupt / softirq (NIC IRQ / NAPI)                |
-| :---------------- | :----------------------------------------------------- | :----------------------------------------------------------- |
-| Triggered by      | Application in user space                              | External hardware device (NIC)                               |
-| Timing            | Synchronous (at the moment code calls it)              | Asynchronous (whenever packets arrive)                       |
-| Execution context | Calling thread (process context)                       | Interrupt / softirq context (not tied to a user process)     |
-| Capabilities      | Can read/write user-space pointers and sleep if needed | Updates kernel queues/flags and wakes waiters (cannot sleep) |
-
-In `epoll_http.c`, synchronous **syscalls** from the application (`connect`/`epoll_ctl` to wire monitoring, `epoll_wait` to sleep, and `recv` to drain bytes) meet asynchronous **interrupts -> NAPI / softirq -> TCP/IP** from the device at the kernel socket receive queue and the epoll interest/ready lists.
-
-Note that if data is already waiting in the socket receive queue when `epoll_wait()` is called, the thread does not sleep and returns immediately. Likewise, mechanisms such as NAPI busy polling can poll for packets without waiting for an IRQ. The diagram illustrates the standard interrupt-driven receive path.
+1. **Receive the frame.** The driver registers empty buffers in the RX descriptor ring. The physical NIC writes a frame into a buffer using DMA and signals its arrival with an interrupt. The interrupt handler schedules NAPI and returns. A later NAPI poll collects frames in batches, keeping TCP processing out of the interrupt handler.
+2. **Identify the connection.** TCP uses the source and destination IP addresses and ports to identify the connection, then uses sequence numbers to assemble the byte stream. The application's fd is local to the process and does not travel in the packet.
+3. **Read the reply.** When the socket becomes readable, the kernel places its registered entry on the ready list. `epoll_wait()` returns the event and its saved `data.ptr`, which identifies the application's `Request`. Calling `recv()` copies bytes from the socket receive queue into that request's `response` array. If the socket is already ready, `epoll_wait()` returns immediately.
 
 ### ✅ Checkpoint
 
