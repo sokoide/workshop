@@ -18,7 +18,7 @@
 
 ## 準備と実行
 
-サンプルの配置先は [`software/assets/epoll/`](assets/epoll/) です。この教材では Linux の `epoll` のみを扱うため、Linux 環境が必要です。macOS の `kqueue`、Windows の I/O Completion Ports（IOCP）は、各 OS で非同期 I/O を扱うための同等の仕組みですが、この教材では扱いません。
+サンプルの配置先は [`software/assets/epoll/`](assets/epoll/) です。この教材では Linux の `epoll` のみを扱うため、Linux 環境が必要です。macOS の `kqueue` や Windows の I/O Completion Ports（IOCP）は、この教材の実行には使いません。ソケットの準備を受けて `recv()` を呼ぶ形と、先に発行した読み取りの完了を受け取る形は区別してください。 続編の [epoll・kqueue・IOCP 実習](async_io_ja.md) では、同じフレームをこの 2 通りの通知で読み比べます。
 
 ```bash
 cd software/assets/epoll
@@ -30,7 +30,20 @@ make run
 # /fake1/3: ok path=/fake1/3 slept=3s
 ```
 
-`make run` はテスト用 Go サーバー（[`server/main.go`](assets/epoll/server/main.go)）を起動して C クライアントをビルド・実行します。C クライアントは `/fake1/3`、`/fake1/1`、`/fake1/2` の順にリクエストを開始しますが、応答はサーバーの待機時間が短い `/fake1/1` → `/fake1/2` → `/fake1/3` の順に表示されます。
+`make run` はテスト用 Go サーバー（[`server/main.go`](assets/epoll/server/main.go)）を起動して C クライアントをビルド・実行します。C クライアントは `/fake1/3`、`/fake1/1`、`/fake1/2` の順にリクエストを開始しますが、負荷の低い環境では通常、応答はサーバーの待機時間が短い `/fake1/1` → `/fake1/2` → `/fake1/3` の順に表示されます。
+
+## まず1本のリクエストを追う
+
+| 段階   | 何が起きるか                                                 | アプリが次にすること                                                                              |
+| ------ | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| 接続中 | 接続がすぐ終わらず、`connect()` が `EINPROGRESS` を返す      | 書き込み可能の通知を待つ。通知後に `SO_ERROR` を調べ、接続の成否を確認する                        |
+| 送信中 | `send()` が要求の一部だけを受け付けることがある              | 送信済みバイト数を覚え、残りを送る                                                                |
+| 受信中 | `epoll_wait()` が読み取り可能の通知を返す                    | `recv()` を呼ぶ。`received_bytes` の位置に追記する。`EAGAIN` なら受信済みのバイトを残して再度待つ |
+| 終了   | `recv()` が 0 を返し、相手側がストリームを閉じたことがわかる | 蓄積したバイトからヘッダーと本文の境界を探し、本文を表示してソケットを閉じる                      |
+
+このクライアントは **HTTP を逐次解析していません**。応答全体を貯め、EOF になって初めて `\r\n\r\n` を探します。EOF を応答の終端とみなせるのは、接続を閉じる条件に限定したこの実習だからです。ソケットエラーのときは 1 件だけ復旧するのではなく、デモ全体を終了します。
+
+**予想してから実行:** 1 秒目に 1 本が読み取り可能になったとき、残り 2 本の応答はもう揃っているでしょうか。`epoll_wait()` が返すのは応答本文ではなくイベントです。準備通知は、要求したサイズの読み取りや HTTP 応答全体の完了を保証しません。
 
 ## 全体の流れ
 
@@ -69,11 +82,11 @@ main
 
 ### 3 つのシステムコール
 
-| 呼び出し | このクライアントでの役割 |
-| --- | --- |
-| `epoll_create1(0)` | 監視用の fd を作る。以後の 2 つの呼び出しに渡す。 |
-| `epoll_ctl()` | ソケットを追加（ADD）し、待つ条件を送信可能から受信可能へ変更（MOD）し、完了したら登録を解除（DEL）する。 |
-| `epoll_wait()` | 準備できたソケットのイベントを配列に受け取り、その件数を返す。 |
+| 呼び出し           | このクライアントでの役割                                                                                  |
+| ------------------ | --------------------------------------------------------------------------------------------------------- |
+| `epoll_create1(0)` | 監視用の fd を作る。以後の 2 つの呼び出しに渡す。                                                         |
+| `epoll_ctl()`      | ソケットを追加（ADD）し、待つ条件を送信可能から受信可能へ変更（MOD）し、完了したら登録を解除（DEL）する。 |
+| `epoll_wait()`     | 準備できたソケットのイベントを配列に受け取り、その件数を返す。                                            |
 
 ### コードの流れ（1〜5）
 
@@ -138,7 +151,7 @@ go run . 127.0.0.1:18080
 # ターミナル 2（リポジトリルートから実行）
 cd software/assets/epoll
 make build
-strace -e trace=epoll_create1,epoll_ctl,epoll_wait,connect,sendto,recvfrom ./epoll_http
+strace -e trace=epoll_create1,epoll_ctl,epoll_wait,epoll_pwait,connect,getsockopt,sendto,recvfrom ./epoll_http
 # 出力例（環境により send/recv の表記や順序の一部は変わります）:
 # epoll_create1(0)                        = 3
 # connect(4, ...)                         = -1 EINPROGRESS (Operation now in progress)
@@ -154,13 +167,13 @@ strace -e trace=epoll_create1,epoll_ctl,epoll_wait,connect,sendto,recvfrom ./epo
 2. `epoll_wait()` が返り、`sendto()` で HTTP リクエストを送り、`epoll_ctl(..., EPOLL_CTL_MOD, ..., EPOLLIN)` へ切り替える。
 3. `epoll_wait()` で応答を待ち、起きた順に `recvfrom()` でデータを読み（まだ続きがあれば `EAGAIN` で次の `epoll_wait()` へ戻り）、`recvfrom()` が `0` を返したら `EPOLL_CTL_DEL` で終了する。
 
-`strace` の表示名や `send`/`recv` と `sendto`/`recvfrom` のどちらで表示されるかは環境によって異なります。
+Linux arm64 では libc が `epoll_wait()` をシステムコール `epoll_pwait` で実装する場合があるため、両方を指定しています。同じ fd で、書き込み可能の通知と最初の送信の間に `getsockopt(..., SO_ERROR, [0], ...)` があることを確認します。次の `make run` や `make compare` も同じポートでサーバーを起動するので、先にターミナル 1 のサーバーを Ctrl-C で停止します。
 
 ## この例の範囲と注意点
 
 - 例は `127.0.0.1` の平文 HTTP に限定しています。DNS、TLS、HTTP ヘッダーの完全な解析は扱いません。
 - 応答本文の終端は `Connection: close` による接続終了（`recv()` が `0` を返すこと）で判断します。HTTP の一般的なクライアント実装では、ヘッダーや `Content-Length`、`Transfer-Encoding` などに従った解析が必要です。
-- デフォルトの Level-Triggered で動作します。Edge-Triggered（`EPOLLET`）を使う場合は、通知のたびに `EAGAIN` が返るまで読み書きを出し切る設計が必要です。
+- デフォルトの Level-Triggered で動作します。Edge-Triggered（`EPOLLET`）では、今すぐ処理できる未読データや送信予定データを残したまま次の通知を待たないでください。`EAGAIN`、EOF・エラー、またはその操作の完了まで進めます。
 - ここで扱うのは readiness（準備完了）通知です。`epoll` 自体がデータを読み込んだり、C の処理を自動再開したりするわけではありません。
 
 ## ネットワーク受信から `recv()` まで
@@ -236,7 +249,7 @@ strace -e trace=epoll_create1,epoll_ctl,epoll_wait,connect,sendto,recvfrom ./epo
 これは待ち時間の長い localhost デモで、結果は環境により変わります。実サービスで `epoll` が常に速いことや、CPU 処理性能の優劣を示すものではありません。pthread 版もこの例では主に待機しており、CPU 処理を複数コアで並列化する効果は測りません。実行には Linux、GCC、Go、curl が必要で、TCP port `18080` を空けてください。
 
 ```bash
-cd software/assets/epoll
+# software/assets/epoll で実行
 make compare COUNT=10000
 ```
 
@@ -251,7 +264,7 @@ make compare COUNT=100
 ビルド生成物を削除します。
 
 ```bash
-cd software/assets/epoll
+# software/assets/epoll で実行
 make clean
 # 期待される結果:
 # rm -f epoll_http pthread_http epoll_compare server/fake_server

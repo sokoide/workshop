@@ -31,12 +31,14 @@ Prepare each exercise from the repository root. Check its prerequisites for tool
 | Use Kubernetes               | Container basics; kind, kubectl, Helm; Linux/macOS/WSL2 | Publish an app through 3 sessions in [basics](infra/kubernetes_basics_en.md) → [operations](infra/kubernetes_operations_en.md)                                                   |
 | Inspect networking internals | Linux, sudo, C compiler, Go; independent advanced path  | Receive frames in [TCP/IP Part 1](infra/tcpip_stack_en.md) → [UDP and integration](infra/tcpip_stack_udp_en.md)                                                                  |
 
+For software mechanisms rather than application design, start directly with [epoll](software/epoll_en.md) for waiting and resuming on one thread, [succinct structures](software/succinct_en.md) for compact tree representations, or [idempotency](software/idempotency_en.md) for behavior after a failed response.
+
 Prepare BBS WS3–WS7 as separate copies with the [start-state tool](tools/prepare_bbs.py). WS3's gRPC code need not carry into WS4. Catalogs can be read directly at the needed pattern.
 
 ## Contents
 
 Each section below is grouped by difficulty and listed in the recommended order
-within its level. Start with WS8 in the Software Architecture Beginner section.
+within its level. For application design, start with WS8 in the Software Architecture Beginner section.
 
 ### Infrastructure
 
@@ -112,6 +114,22 @@ within its level. Start with WS8 in the Software Architecture Beginner section.
   - Metric collection and dashboard construction with Node Exporter + Prometheus + Grafana.
 
 ### Software Architecture
+
+#### CS and Systems Foundations
+
+This section assumes you can build a small program and run its tests. Choose a row by the engineering question you want to answer. In each lab, **predict the result, run it, then change one thing and explain the difference**. The database track uses one database all the way through: follow parts 1–4 in order and keep the temporary directory between parts.
+
+| Workshop                                                                       | What to verify                                                                                                                                                         | Tools / platform               |
+| ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| [Constrained permutations and Eight Queens](./software/backtracking_en.md)     | Pruning visits fewer states without changing the solutions.                                                                                                            | C++17; macOS or Linux          |
+| [Red-black tree deletion](./software/red_black_delete_en.md)                   | Removing a black node can break equal black height; test that deletion restores it.                                                                                    | Go; macOS or Linux             |
+| [Succinct trees (LOUDS)](./software/succinct_en.md)                            | Recover a word from three separate pieces: tree shape, edge labels, and word endings.                                                                                  | See the workshop               |
+| [Database 1/4: Persistent KV](./software/tiny_kv_en.md)                        | A partial WAL frame must not update just one of two keys.                                                                                                              | Go; macOS or Linux             |
+| [Database 2/4: Transactions](./software/tiny_transactions_en.md)               | Two competing transfers from the same balance cannot both succeed.                                                                                                     | Go; macOS or Linux             |
+| [Database 3/4: Tables and constraints](./software/tiny_relational_en.md)       | Reject a transfer to a missing account without changing balances or history.                                                                                           | Go; macOS or Linux             |
+| [Database 4/4: SQL and query plans](./software/tiny_rdb_en.md)                 | The same query returns the same rows with and without a secondary index; compare logical reads, not runtime.                                                           | Go; macOS or Linux             |
+| [epoll, kqueue, and IOCP](./software/async_io_en.md)                           | Reassemble the same frames from partial reads. Compare a readiness notification with a completed read; start with [epoll](./software/epoll_en.md) if new to readiness. | C; run the example for your OS |
+| [Retries, logical clocks, and Raft](./software/distributed_fundamentals_en.md) | Explain how a lost reply, concurrent events, and a network partition require different responses.                                                                      | Go; macOS or Linux             |
 
 #### Beginner
 

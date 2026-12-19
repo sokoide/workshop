@@ -22,11 +22,13 @@
 | Kubernetes を使う   | コンテナの基礎、kind・kubectl・Helm、Linux/macOS/WSL2 | [基礎](infra/kubernetes_basics_ja.md) の 3 セッションでアプリを公開 → [運用](infra/kubernetes_operations_ja.md)                                                           |
 | 通信の内部を調べる  | Linux、sudo、C コンパイラー、Go。上級の独立経路       | [TCP/IP 前編](infra/tcpip_stack_ja.md) でフレーム受信 → [UDP・統合](infra/tcpip_stack_udp_ja.md)                                                                          |
 
+ソフトウェアの仕組みを知りたい場合は、WS8 を経由せず [epoll](software/epoll_ja.md) で 1 スレッドの待機と再開、[Succinct](software/succinct_ja.md) で木の表現、[冪等性](software/idempotency_ja.md) で失敗時の振る舞いをそれぞれ学べます。
+
 BBS の WS3〜WS7 は [開始状態生成ツール](tools/prepare_bbs.py) で別々のコピーを作ります。WS3 の gRPC コードを WS4 へ持ち越す必要はありません。カタログは必要なパターンから直接読めます。
 
 ## 内容
 
-各セクションは難易度別に分類し、レベル内では推奨順に並べています。まずはソフトウェア・アーキテクチャの初級セクションにある WS8 から始めてください。
+各セクションは難易度別に分類し、レベル内では推奨順に並べています。設計を学ぶ場合はソフトウェア・アーキテクチャの初級セクションにある WS8 から始めてください。
 
 ### インフラ関連
 
@@ -102,6 +104,22 @@ BBS の WS3〜WS7 は [開始状態生成ツール](tools/prepare_bbs.py) で別
   - Node Exporter + Prometheus + Grafana でメトリクス収集・ダッシュボード構築
 
 ### ソフトウェア・アーキテクチャ関連
+
+#### CS とシステムの基礎実習
+
+小さなプログラムをビルドし、テストを実行できる SWE 向けです。確かめたいことから実習を選び、**結果を予想する → 実行する → 1 か所変えて違いを説明する**の順で進めます。データベースの 1〜4 は同じ DB を使うので、順に読み、途中で一時ディレクトリを削除しないでください。
+
+| 実習                                                              | 確かめること                                                                                                                       | 道具・環境                |
+| ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
+| [制約付き順列と 8 Queens](./software/backtracking_ja.md)          | 枝刈りで探索する状態が減っても、解は変わらない。                                                                                   | C++17、macOS または Linux |
+| [赤黒木の削除](./software/red_black_delete_ja.md)                 | 黒ノードの削除で崩れる黒高さを、修復処理が元に戻す。                                                                               | Go、macOS または Linux    |
+| [簡潔データ構造（LOUDS）](./software/succinct_ja.md)              | 木の形・辺の文字・単語の終端を別々に持ち、組み合わせて単語を引ける。                                                               | 実習を参照                |
+| [DB 1/4：永続 KV](./software/tiny_kv_ja.md)                       | 書きかけの WAL を復旧しても、2 キーの片方だけは更新されない。                                                                      | Go、macOS または Linux    |
+| [DB 2/4：トランザクション](./software/tiny_transactions_ja.md)    | 同じ残高からの同時送金で、片方しか成功しない。                                                                                     | Go、macOS または Linux    |
+| [DB 3/4：テーブルと制約](./software/tiny_relational_ja.md)        | 存在しない口座への送金を拒否しても、残高も履歴も変わらない。                                                                       | Go、macOS または Linux    |
+| [DB 4/4：SQL と実行計画](./software/tiny_rdb_ja.md)               | 索引を追加しても同じ SQL は同じ行を返す。実行時間でなく、調べた行数を比べる。                                                      | Go、macOS または Linux    |
+| [epoll・kqueue・IOCP](./software/async_io_ja.md)                  | 分割された読み取りから同じフレームを復元する。準備通知と完了通知の違いが初めてなら、先に [epoll 実習](./software/epoll_ja.md) へ。 | C、手元の OS 用の例を実行 |
+| [再送・論理時計・Raft](./software/distributed_fundamentals_ja.md) | 応答の欠落、並行イベント、通信の分断で何が別々の問題になるか説明する。                                                             | Go、macOS または Linux    |
 
 #### 初級
 

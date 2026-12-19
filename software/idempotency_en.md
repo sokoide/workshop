@@ -8,19 +8,24 @@ In this workshop, you will learn the "Idempotency" pattern to safely retry opera
 
 > **💡 Glossary**: For technical terms such as [Idempotency](../infra/glossary_en.md#software), [Retry](../infra/glossary_en.md#software), and [Dead Letter Queue](../infra/glossary_en.md#software), please refer to the [Glossary](../infra/glossary_en.md).
 
+## Start with a Lost Response
+
+Send a request to debit 30 from a balance of 100. The server succeeds, but the response never arrives. Processing the request again leaves 40; replaying the response leaves 70. A client timeout alone cannot tell you which happened.
+
+**Keep the same key when retrying one operation; use a new key for a new operation.** If the duplicate check and the balance update are independent, a crash between them can put them out of sync. Trace a lost response after success separately from an operation that actually failed. In [Retries, Logical Clocks, and Raft](distributed_fundamentals_en.md), simulate a lost response without Redis and see why the operation and duplicate record must be saved together.
+
 ## Implementation Code
 
 An executable minimal sample is available in [`software/assets/idempotency/`](assets/idempotency/). It is a CLI that stores balances and idempotency keys in Redis.
 
 ```bash
-cd software/assets/idempotency
-ls -la
+ls software/assets/idempotency
 # domain/  usecase/  infra/  main.go
 ```
 
 ## Goal
 
-Design and implement an idempotent API and build a system where retries can be performed safely.
+Use a Redis-backed charge CLI to tell a new debit from a replay, then identify the failure window where this example cannot promise one debit. The sample uses two Redis writes, not a single transaction.
 
 ```mermaid
 sequenceDiagram
@@ -63,8 +68,8 @@ In distributed systems, network failures and timeouts occur daily.
 
 ### ✅ Idempotency Solutions
 
-- **Safe Retries**: Clients can resend requests with peace of mind.
-- **Accuracy**: Prevent double processing, overbilling, and data inconsistency.
+- **Safe Retries**: A retry can reuse a saved outcome instead of repeating the debit.
+- **Accuracy**: To cover a lost reply **and** a crash, the effect and receipt must commit together.
 - **Clarity**: Traceability of request status.
 
 ---
@@ -127,25 +132,23 @@ software/assets/idempotency/
 
 ## Setup
 
-### 1. Start Redis
+### 1. Start a dedicated Redis instance
+
+Start at the repository root with Go 1.23+, `uuidgen`, and **one** container runtime. Use an unused local port 6379 and a fresh container. This CLI always connects to `localhost:6379`: if startup fails, stop here rather than charging a different Redis. Keep the same shell and choose Docker instead by setting `runtime=docker`.
 
 ```bash
-# For Podman
-podman run -d --name idempotency-redis \
-  -p 6379:6379 \
-  docker.io/library/redis:alpine
-
-# For Docker (alternative)
-docker run -d --name idempotency-redis \
-  -p 6379:6379 \
-  redis:alpine
+runtime=podman
+"$runtime" run -d --name idempotency-redis -p 127.0.0.1:6379:6379 docker.io/library/redis:alpine
+"$runtime" exec idempotency-redis redis-cli PING
+# Expected output: PONG
 ```
 
-### 2. Project Setup
+### 2. Enter the Go module
 
 ```bash
 cd software/assets/idempotency
-go mod tidy
+go test ./...
+# Expected output: the module tests pass.
 ```
 
 ### ✅ Checkpoint
@@ -191,22 +194,27 @@ go run main.go -user user2 -amount 100 -idempotency-key "$key"
 # Retry with the same key
 go run main.go -user user2 -amount 100 -idempotency-key "$key"
 # Result: &{Status:success Balance:900 Source:Cache (Idempotent)}
+
+go run main.go -user user2 -amount 50 -idempotency-key "$key"
+# Expected output: idempotency key conflicts ... (nonzero exit)
+"$runtime" exec idempotency-redis redis-cli GET balance:user2
+# Expected output: 900
 ```
 
 ### ✅ Checkpoint
 
 - [ ] Confirmed processing is not duplicated when retrying with the same Idempotency Key
-- [ ] Confirmed new processing occurs for a different Key
+- [ ] Confirmed that changing the amount under the same key produces an error without changing the balance
 
 ### STEP 3: Inspect the Idempotency Store
 
 The sample stores processing results in Redis for 24 hours, using the `idemp:` key prefix.
 
-In the same shell as STEP 2, inspect the stored request and response and the remaining lifetime in seconds. If you started Redis with Docker, replace `podman` with `docker`.
+In the same shell as STEP 2, inspect the stored request and response and the remaining lifetime in seconds.
 
 ```bash
-podman exec idempotency-redis redis-cli GET "idemp:$key"
-podman exec idempotency-redis redis-cli TTL "idemp:$key"
+"$runtime" exec idempotency-redis redis-cli GET "idemp:$key"
+"$runtime" exec idempotency-redis redis-cli TTL "idemp:$key"
 ```
 
 `GET` returns JSON with `request` and `response`. Right after the request, `TTL` returns a positive value up to 86400. `-1` means the key has no expiry, and `-2` means the key is absent. See the [Redis adapter](assets/idempotency/infra/idempotency_store.go) for the storage implementation.
@@ -228,7 +236,7 @@ If saving the result fails immediately after the balance update, the next attemp
 
 ### ✅ Checkpoint
 
-- [ ] Confirmed Clean Architecture layers are separated
+- [ ] Located the two writes in `Execute`: after `UpdateBalance` succeeds but before `SaveResult` succeeds, a retry can charge again. A lock around this code does not undo the first write.
 
 ---
 
@@ -288,8 +296,8 @@ When a charge API is retried, the same operation should debit the balance once. 
 ## Cleanup
 
 ```bash
-podman stop idempotency-redis
-podman rm idempotency-redis
+"$runtime" stop idempotency-redis
+"$runtime" rm -v idempotency-redis
 ```
 
 ---
@@ -311,7 +319,7 @@ podman rm idempotency-redis
 **Causes and Solutions:**
 
 - **Use UUID v4**: Use a cryptographically strong random number generator.
-- **Client-side Generation**: Letting the client generate the Key is the safest.
+- **One logical operation, one key**: clients must preserve the key across retries. A new UUID for each attempt defeats duplicate detection.
 
 ### Processing Request Hangs
 
@@ -320,7 +328,7 @@ podman rm idempotency-redis
 **Causes and Solutions:**
 
 - **Lock TTL**: Always set a TTL (typically 30s) on locks.
-- **Deadlock Detection**: Implement backoff and retry if processing time exceeds TTL.
+- **Lease expiry is not deadlock detection**: a slow original request may still be running after the 30-second lease. Backoff reduces contention; it cannot prevent stale writes. Do not retry an uncertain debit until its outcome is reconciled.
 
 ### Redis and Persistent-DB Inconsistency
 
@@ -338,12 +346,7 @@ podman rm idempotency-redis
 
 ### macOS
 
-You can also install Redis directly via Homebrew.
-
-```bash
-brew install redis
-brew services start redis
-```
+Use the same steps with a container runtime backed by a Linux VM, such as Docker. Do not start the container on a port already used by a host Redis service.
 
 ### Windows
 

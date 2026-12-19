@@ -44,6 +44,11 @@ bin/
 vendor/
 # Software specific binary
 software/advent-of-calm-2025/advent-of-calm-2025
+# epoll workshop build artifacts
+software/assets/epoll/epoll_http
+software/assets/epoll/pthread_http
+software/assets/epoll/epoll_compare
+software/assets/epoll/server/fake_server
 # Binaries built while following the oauth2 workshop docs (envoy-backend is tracked on purpose)
 infra/assets/oauth2/api/oauth2-resource-server
 infra/assets/oauth2/client/oauth2-client

@@ -8,19 +8,24 @@
 
 > **💡 用語集**: この実習で登場する[冪等性](../infra/glossary_ja.md#software)や[再試行](../infra/glossary_ja.md#software)、[デッドレターキュー](../infra/glossary_ja.md#software)などの専門用語は [用語集](../infra/glossary_ja.md) を参照してください。
 
+## まず、返事だけが消える場面を考える
+
+残高 100 から 30 を引く要求を送ります。サーバーは成功しましたが、返事が届きません。同じ要求をもう一度処理すると残高は 40 になり、返事を再送するだけなら 70 のままです。クライアントがタイムアウトしたという事実だけでは、どちらを選ぶべきか分かりません。
+
+この実習では、**同じ処理の再試行には同じキーを使い、別の処理には別のキーを使う**と覚えてください。重複判定と残高更新が独立していると、その間で停止したときにずれます。成功後に返事だけが消える場合と、処理そのものが失敗する場合を分けて追ってみましょう。 [再送・論理時計・Raft 実習](distributed_fundamentals_ja.md) では、Redis を使わずに返事の欠落を再現し、処理と重複記録をまとめる理由を確かめられます。
+
 ## 実装コード
 
 この実習の実行可能な最小サンプルは [`software/assets/idempotency/`](assets/idempotency/) にあります。Redis に残高と冪等性キーを保存する CLI です。
 
 ```bash
-cd software/assets/idempotency
-ls -la
+ls software/assets/idempotency
 # domain/  usecase/  infra/  main.go
 ```
 
 ## ゴール
 
-冪等性を持つ API を設計・実装し、再試行が安全に行えるシステムを構築します。
+Redis を使う課金 CLI で、新規の引き落としと以前の結果の再送を区別します。そのうえで、この例が二重引き落としを防げない障害箇所を特定します。残高と結果は、同一トランザクションではなく 2 回の Redis 書き込みで保存します。
 
 ```mermaid
 sequenceDiagram
@@ -63,8 +68,8 @@ sequenceDiagram
 
 ### ✅ 冪等性の解決策
 
-- **安全な再試行**: クライアントは安心してリクエストを再送できる。
-- **正確性**: 二重処理、過剰な請求、データ不整合を防止。
+- **安全な再試行**: 結果が保存されていれば再度引き落とさずに応答できる。
+- **正確性**: 返事の欠落だけでなくクラッシュにも備えるには、業務更新と結果の記録を同時に確定させる。
 - **明確性**: リクエストの状態を追跡可能。
 
 ---
@@ -127,25 +132,23 @@ software/assets/idempotency/
 
 ## 準備
 
-### 1. Redis の起動
+### 1. 実習専用の Redis を起動する
+
+リポジトリのルートから、Go 1.23 以上、`uuidgen`、コンテナランタイム **1 種類**を使います。ローカルのポート 6379 が空いている状態で新しいコンテナを起動してください。CLI の接続先は `localhost:6379` 固定です。起動に失敗した場合は、別の Redis に書き込まないよう先に進まないでください。最後まで同じシェルを使い、Docker の場合は `runtime=docker` に変えます。
 
 ```bash
-# Podman の場合
-podman run -d --name idempotency-redis \
-  -p 6379:6379 \
-  docker.io/library/redis:alpine
-
-# Docker の場合（読み替え）
-docker run -d --name idempotency-redis \
-  -p 6379:6379 \
-  redis:alpine
+runtime=podman
+"$runtime" run -d --name idempotency-redis -p 127.0.0.1:6379:6379 docker.io/library/redis:alpine
+"$runtime" exec idempotency-redis redis-cli PING
+# Expected output: PONG
 ```
 
-### 2. プロジェクトのセットアップ
+### 2. Go モジュールに移動する
 
 ```bash
 cd software/assets/idempotency
-go mod tidy
+go test ./...
+# Expected output: the module tests pass.
 ```
 
 ### ✅ チェックポイント
@@ -191,22 +194,27 @@ go run main.go -user user2 -amount 100 -idempotency-key "$key"
 # 同じキーで再試行
 go run main.go -user user2 -amount 100 -idempotency-key "$key"
 # Result: &{Status:success Balance:900 Source:Cache (Idempotent)}
+
+go run main.go -user user2 -amount 50 -idempotency-key "$key"
+# Expected output: idempotency key conflicts ... (nonzero exit)
+"$runtime" exec idempotency-redis redis-cli GET balance:user2
+# Expected output: 900
 ```
 
 ### ✅ チェックポイント
 
 - [ ] 同じ Idempotency Key で再試行しても、処理が重複しないことを確認した
-- [ ] 異なる Key では新しい処理が行われることを確認した
+- [ ] 同じキーで金額だけを変えると、エラーになり残高が変わらないことを確認した
 
 ### STEP 3: 冪等性ストアを確認
 
 サンプルでは Redis に処理結果を 24 時間保存します。キーの接頭辞は `idemp:` です。
 
-STEP 2 と同じシェルで、保存された要求・応答と残り秒数を確認します。Docker で起動した場合は `podman` を `docker` に読み替えます。
+STEP 2 と同じシェルで、保存された要求・応答と残り秒数を確認します。
 
 ```bash
-podman exec idempotency-redis redis-cli GET "idemp:$key"
-podman exec idempotency-redis redis-cli TTL "idemp:$key"
+"$runtime" exec idempotency-redis redis-cli GET "idemp:$key"
+"$runtime" exec idempotency-redis redis-cli TTL "idemp:$key"
 ```
 
 `GET` は `request` と `response` を含む JSON を返します。実行直後の `TTL` は 0 より大きく 86400 以下です。`-1` は有効期限なし、`-2` はキーが存在しないことを示します。保存と読み取りの実装は [Redis アダプター](assets/idempotency/infra/idempotency_store.go) で確認できます。
@@ -228,7 +236,7 @@ podman exec idempotency-redis redis-cli TTL "idemp:$key"
 
 ### ✅ チェックポイント
 
-- [ ] クリーンアーキテクチャの各レイヤーが分離されていることを確認した
+- [ ] `Execute` で 2 回の書き込みを確認した。`UpdateBalance` の成功後、`SaveResult` の成功前に停止したら再試行で二重課金になり得ます。ロックでは最初の書き込みを取り消せません。
 
 ---
 
@@ -288,8 +296,8 @@ sequenceDiagram
 ## 片付け
 
 ```bash
-podman stop idempotency-redis
-podman rm idempotency-redis
+"$runtime" stop idempotency-redis
+"$runtime" rm -v idempotency-redis
 ```
 
 ---
@@ -311,7 +319,7 @@ podman rm idempotency-redis
 **原因と対処:**
 
 - **UUID v4 の使用**: 暗号的に強力な乱数生成器を使用してください
-- **クライアントサイド生成**: クライアントに Key 生成を任せるのが最も安全です
+- **業務操作ごとに 1 キー**: クライアントは再送時にも元のキーを保持します。試行ごとに新しい UUID を作ると重複検出は働きません。
 
 ### 処理中のリクエストがハングする
 
@@ -320,7 +328,7 @@ podman rm idempotency-redis
 **原因と対処:**
 
 - **Lock の TTL**: ロックには必ず TTL（通常 30 秒）を設定してください
-- **デッドロック検出**: 処理時間が TTL を超える場合は、バックオフと再試行を実装してください
+- **期限切れはデッドロック検出ではありません**: 30 秒を過ぎても元の処理が動いている場合があります。バックオフは競合を和らげますが、期限切れ後の古い処理の書き込みを防げません。引き落としの成否が不明なら、再試行前に記録を照合します。
 
 ### Redis と永続 DB の不整合
 
@@ -338,12 +346,7 @@ podman rm idempotency-redis
 
 ### macOS の場合
 
-Homebrew で Redis を直接インストールすることも可能です。
-
-```bash
-brew install redis
-brew services start redis
-```
+Linux VM を使うコンテナランタイム（たとえば Docker）で同じ手順を実行できます。コンテナの Redis とホストの既存 Redis を同じポートで起動しないでください。
 
 ### Windows の場合
 

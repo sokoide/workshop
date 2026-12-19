@@ -21,6 +21,10 @@ By the end of this guide, you can:
 
 ---
 
+## Trace a Tiny Dictionary First
+
+For the keys `an`, `ant`, and `as`, list the nodes in breadth-first order: root, `a`, `an`, `as`, `ant`. Predict the child counts and the terminal flags before checking: counts = `1 2 1 0 0`, shape = `10 110 10 0 0`, incoming edge labels = `a n s t`, terminal flags = `0 0 1 1 1`. The shape tells you which nodes are connected; it cannot tell you whether `a` or `an` is a whole word.
+
 ## Prerequisites
 
 ### Succinct vs. Compressed
@@ -31,7 +35,7 @@ By the end of this guide, you can:
 ### Why it Works in Practice
 
 - Better memory locality, improving cache hit rates.
-- Fewer pointer traversals, reducing CPU branch mispredictions.
+- Array offsets can avoid pointer chasing. Whether cache misses or branch mispredictions decrease must be measured.
 - Effective for large-scale dictionaries, full-text search, and column-oriented data.
 
 ### 3 Key Points to Remember
@@ -149,7 +153,7 @@ In short, you only want to represent the "shape of the tree," but you are paying
 
 ## 2. Radix Tree / Patricia Trie (Structure Compression)
 
-This method compresses the Trie by merging nodes that have only one child, holding strings (labels) on the edges.
+Merge single-child chains into strings on the edges, stopping at branch points and word endings. Although `app` has only one child in this example, merging through it without recording the word boundary would lose the key `app`.
 
 - **Pros**: Reduced tree depth and dramatically fewer nodes. Used in Go's `httprouter`.
 - **Cons**: String splitting and splicing make the implementation slightly more complex.
@@ -174,14 +178,14 @@ graph TD
 
 ## 3. Double Array Trie (Acceleration via Arrays)
 
-This method represents the Trie using only two integer arrays (`base` and `check`), completely eliminating pointers. It is often considered the **best balance between search speed and memory efficiency** for static dictionaries.
+Two integer arrays (`base` and `check`) encode transitions without child pointers. A separate `term` flag distinguishes words from prefixes. This trades construction time and possibly unused slots for a small, predictable number of operations per input byte.
 
 - **Transition formula**: `next_state = base[current_state] + code(char)`
 - **Verification**: `check[next_state] == current_state` (verifies if the transition is valid)
 
 ### Pros
 
-- **Blazing Fast**: Transition achieved via simple array index access (O(1) per character).
+- **Lookup cost**: Transition achieved via simple array index access (O(1) per character).
 - **Pointer-less**: Densely packed in memory, leading to excellent cache efficiency.
 
 ### Cons
@@ -193,7 +197,7 @@ This method represents the Trie using only two integer arrays (`base` and `check
 
 ```mermaid
 flowchart LR
-    T["Trie"] --> A["Assign state numbers to each node"]
+    T["Trie"] --> A["Queue root at slot 0"]
     A --> B["Determine base[s]<br>(Find position where children don't collide)"]
     B --> C["next = base[s] + code(c)<br>Record check[next] = s"]
     C --> D["Set term flag for<br>terminal nodes"]
@@ -201,50 +205,22 @@ flowchart LR
 
 ### Example (`app`, `apple`, `ban` - 3 words)
 
-First, let's visualize the Trie.
+The table lists the occupied slots from the Go program below. The builder visits prefixes in breadth-first order, but a slot number is **not** the prefix’s position in that traversal. Codes are `a=1, …, z=26`.
 
 ```text
-root
-├─ a (code=97)
-│  └─ p (code=112)
-│     └─ p * (code=112, Terminate: "app")
-│        └─ l (code=108)
-│           └─ e * (code=101, Terminate: "apple")
-└─ b (code=98)
-   └─ a (code=97)
-      └─ n * (code=110, Terminate: "ban")
+prefix   state   base   check   term
+(root)      0      1       0      0
+a           2      1       0      0
+b           3      3       0      0
+ap         17      2       2      0
+ba          4      1       3      0
+app        18      1      17      1
+ban        15      0       4      1
+appl       13      1      18      0
+apple       6      0      13      1
 ```
 
-Next, assign state numbers (starting from 0, BFS order) and map them into `base/check`.
-
-```text
-State assignment (BFS order):
-  0=root, 1=a, 2=b, 3=p(p of app), 4=a(a of ban), 5=p(pp of app), 6=n, 7=l, 8=e
-
-base[0] = 0  → child 'a'(97) is next=0+97=97, child 'b'(98) is next=0+98=98
-             (Choose base[0] such that it doesn't collide)
-
-Simplified representation:
-
- state | base | check | term
--------|------|-------|------
-   0   |  1   |  -1   |  0    ← root
-   1   |  2   |   0   |  0    ← 'a'
-   2   |  3   |   0   |  0    ← 'b'
-   3   |  4   |   1   |  0    ← 'p'
-   4   |  5   |   2   |  0    ← 'a'
-   5   |  6   |   3   |  1    ← 'p' (end of "app")
-   6   |  -   |   4   |  1    ← 'n' (end of "ban")
-   7   |  8   |   5   |  0    ← 'l'
-   8   |  -   |   7   |  1    ← 'e' (end of "apple")
-
-Transition Example: Search "app"
-  s=0, 'a' → next = base[0] + code('a') = ...
-  (See the Go code below for the actual implementation details)
-```
-
-> [!NOTE]
-> The actual value of `base` is determined as an "index offset where all children do not collide." The table above is a simplified version for conceptual understanding.
+Trace `app`: start at 0; `a` gives 1 + 1 = 2; `p` gives 1 + 16 = 17; the next `p` gives 2 + 16 = 18. Each child’s `check` equals the previous state, and `term[18]` is true. Why not `ap`? It reaches state 17, but that state is not terminal.
 
 ### Visualizing the Transformation
 
@@ -262,9 +238,9 @@ graph TD
     end
     subgraph "Double Array (After Conversion)"
         direction LR
-        T1["base[]:<br>[1,2,3,4,5,6,-,8,-]"]
-        T2["check[]:<br>[-1,0,0,1,2,3,-,5,-]"]
-        T3["term[]:<br>[0,0,0,0,0,1,-,0,1]"]
+        T1["base[17] = 2"]
+        T2["check[18] = 17"]
+        T3["term[18] = true"]
     end
     P20 -. "No pointers<br>Replaced by array access" .-> T1
 ```
@@ -278,10 +254,7 @@ package main
 
 import "fmt"
 
-const (
-	alphabetSize = 26
-	base0        = 1 // Offset for character codes ('a'=1)
-)
+const alphabetSize = 26
 
 // DoubleArrayTrie represents a Trie with three arrays: base, check, and term.
 // base[s] + code(c) = next state, and check[next] == s verifies the transition.
@@ -308,7 +281,7 @@ func newDAT(size int) *DoubleArrayTrie {
 func code(c byte) int { return int(c-'a') + 1 }
 
 // Build constructs a Double Array from a list of words (minimal demo).
-// Requirement: words must be sorted and contain lowercase alphabet only.
+// Input keys use ASCII lowercase letters; insertion order does not matter.
 func Build(words []string) *DoubleArrayTrie {
 	// First, create a pointer-based Trie, then convert to DA.
 	type node struct {
@@ -415,7 +388,7 @@ func main() {
 	words := []string{"app", "apple", "ban"}
 	dat := Build(words)
 
-	tests := []string{"app", "apple", "ap", "ban", "band", "ban"}
+	tests := []string{"app", "apple", "ap", "ban", "band", "a"}
 	for _, w := range tests {
 		fmt.Printf("Search(%q) = %v\n", w, dat.Search(w))
 	}
@@ -432,7 +405,7 @@ go run main.go
 # Search("ap") = false
 # Search("ban") = true
 # Search("band") = false
-# Search("ban") = true
+# Search("a") = false
 ```
 
 ### Key Understanding Points
@@ -589,6 +562,28 @@ func (bv *BitVector) Rank1(i int) int {
 }
 ```
 
+This is library code, not a standalone program. To exercise the word boundary, save it in a fresh directory as `bitvector.go`. In that directory, save the following as `bitvector_test.go`:
+
+```go
+package succinct
+
+import "testing"
+
+func TestRankBoundary(t *testing.T) {
+	bv := NewBitVector(65)
+	bv.Set(0)
+	bv.Set(64)
+	if bv.Rank1(63) != 1 || bv.Rank1(64) != 2 {
+		t.Fatal("rank must include the bit at its index")
+	}
+}
+```
+
+```bash
+go test -v bitvector.go bitvector_test.go
+# Expected output: --- PASS: TestRankBoundary
+```
+
 ### Key Understanding Points
 
 - Pack bit strings into `[]uint64` instead of `[]bool`.
@@ -597,7 +592,7 @@ func (bv *BitVector) Rank1(i int) int {
 
 ### ✅ Checkpoint
 
-- [ ] You can explain why `[]uint64` with `math/bits` beats `[]bool` for a bit vector (word-level parallelism, no byte-per-bit storage)
+- [ ] For an inclusive rank, why do positions 63 and 64 differ here? Index 64 is the first bit in the second word. The teaching implementation scans the preceding words, so its cost grows with the query position.
 
 ---
 
@@ -610,11 +605,13 @@ func (bv *BitVector) Rank1(i int) int {
 | **Double Array**       | High (Arrays only)    | **Extremely High** | Difficult | Static dictionaries           |
 | **LOUDS**              | **Extremely High**    | Medium-High        | Difficult | Large-scale / low-memory      |
 
+The ratings are design heuristics, not benchmark results. Actual memory includes holes in a double array and the LOUDS labels and navigation indexes.
+
 ### In a Nutshell
 
 - **Pointer-based**: Easy to build and update, but consumes memory due to runtime overhead.
 - **Double Array**: Difficult to build, but extremely fast lookup and compact.
-- **LOUDS**: The hardest to build, but achieves near-theoretical memory limits.
+- **LOUDS**: The shape alone uses 2N − 1 bits here; count labels, terminals and navigation indexes separately.
 
 ### Rough Estimate: A 6 Million Node Trie
 
@@ -690,87 +687,54 @@ flowchart TD
 
 ---
 
-## 8. Real-world Example: Mozc (Google Japanese Input)
+## 8. Read a real LOUDS trie: Mozc
 
-[Mozc](https://github.com/google/mozc), the open-source version of Google Japanese Input, extensively uses Trie structures to balance memory efficiency and search speed.
+Open Mozc’s [LoudsTrie header](https://github.com/google/mozc/blob/master/src/storage/louds/louds_trie.h). Find `louds_`, `terminal_bit_vector_`, and `edge_character_`: they correspond to shape, end markers, and labels in the small dictionary. Mozc also uses a super-root, so do not copy the toy example’s raw indices into its code.
 
-### Key Use Cases
+### Exact match, common-prefix search, and completion
 
-1. **Fast Lookup with Double-Array Trie**:
-   - Mozc uses a [Darts](https://github.com/google/mozc/blob/master/src/base/darts.h) based implementation.
-   - **Purpose**: Candidate search and predictive input (Kana-Kanji conversion).
-   - **Source**: [`src/storage/dictionary/`](https://github.com/google/mozc/tree/master/src/storage/dictionary)
+For the same dictionary, the three operations answer different questions:
 
-2. **Massive Dictionary Compression with LOUDS**:
-   - For huge system dictionaries (millions of words), it uses LOUDS.
-   - **Purpose**: Minimize memory footprint while maintaining millisecond-level lookups.
-   - **Source**: [`src/storage/louds/`](https://github.com/google/mozc/tree/master/src/storage/louds)
-
-3. **Predictive Input (Suggestion) Acceleration**:
-   - Uses "Common Prefix Search" to instantly list words (e.g., "today", "tomorrow") starting from a prefix.
-   - **Source**: [`src/prediction/dictionary_predictor.cc`](https://github.com/google/mozc/blob/master/src/prediction/dictionary_predictor.cc)
-
-### Why Trie for Mozc?
-
-- **Common Prefix Search**: Japanese "yomi" (readings) often overlap, and Trie's prefix sharing directly leads to massive memory savings.
-- **Deterministic Speed**: Unlike hash tables, lookups have a constant speed ($O(1)$ per char for Double-Array), minimizing latency for the user.
+| Operation             | Query  | Result            | How                                        |
+| --------------------- | ------ | ----------------- | ------------------------------------------ |
+| Exact lookup          | `a`    | no                | A path exists but the node is not terminal |
+| Common-prefix search  | `ants` | `an`, `ant`       | Report terminals visited on the query path |
+| Predictive completion | `a`    | `an`, `ant`, `as` | Enumerate terminals below the prefix       |
 
 ### ✅ Checkpoint
 
-- [ ] You can explain why Mozc uses LOUDS/Double Array for the static system dictionary but hash tables for the dynamic user dictionary
+- [ ] Find `HasKey` and `PrefixSearch` in the header. Which one can emit multiple terminals along one path? Which of the three operations needs to visit a subtree?
 
 ---
 
-## 9. Optimization for Multi-byte (Japanese/Unicode) Environments
+## 9. Decide what “one character” means
 
-In languages like Japanese (Unicode) where the character set is massive, implementing "one character = one node" would result in tens of thousands of branches per node, causing the structure to collapse. Real-world products solve this with the following strategies.
+A Unicode trie does not allocate every possible character at every node. A sparse map stores only the outgoing labels that occur. A byte trie uses a smaller alphabet (0–255) but can create more levels. For example, `あ` is one code point and three UTF-8 bytes; `A` is one of each.
 
-### UTF-8 Byte Sequence Decomposition
+### Compare using the same workload
 
-Instead of treating multi-byte characters as single units, it is common to **decompose them into UTF-8 byte sequences (0–255) and map them onto the Trie**.
-
-- **Pros**: Limits the branches per node to a maximum of 256, stabilizing Double Array packing efficiency and pointer-based memory management.
-- **Cons**: Increases tree depth by 3x–4x (3 bytes per Japanese character), but the benefits of simplified search algorithms and improved memory efficiency outweigh this cost.
-
-### Static vs. Dynamic Dictionary Trade-offs
-
-IMEs like Mozc choose different data structures based on the use case:
-
-- **System Dictionary (Static)**: Since it is not rewritten after construction, **LOUDS** (extreme compression) or **Double Array** (fastest lookup) are chosen.
-- **User Dictionary (Dynamic)**: Due to frequent additions and deletions, **B-trees** or **Hash Tables**, which are more resilient to updates than Tries, are typically used.
-
-### Suitability in Japanese Environments
-
-| Structure         | Suitability            | Features                                                                                          |
-| :---------------- | :--------------------- | :------------------------------------------------------------------------------------------------ |
-| **Pointer-based** | Low                    | Excessive memory consumption. Not suitable for mobile or background PC software.                  |
-| **Double Array**  | **High (Lookup)**      | Fastest speed. Cache efficiency is key when traversing deeper trees due to UTF-8 decomposition.   |
-| **LOUDS**         | **High (Compression)** | Smallest size. Powerful in memory-constrained environments like mobile devices.                   |
-| **Radix Tree**    | Medium                 | Effective for long readings. Concepts are sometimes integrated into LOUDS internal optimizations. |
+Count code points and bytes in your actual keys. Decide whether exact byte identity is the desired match: `é` and `e` followed by a combining acute accent look alike but have different byte sequences. If they must match, normalize both input and lookup keys consistently **before** building and searching. Neither LOUDS nor a double array decides this for you.
 
 ### ✅ Checkpoint
 
-- [ ] You can explain how UTF-8 byte decomposition keeps the branching factor bounded at 256 for multi-byte scripts
+- [ ] Does a 256-symbol alphabet imply 256 allocated children per node? No. Distinguish the range of possible labels, the children actually present, and the chosen representation.
 
 ---
 
 ## Summary
 
-- **Radix Tree**: "Structural efficiency" by pruning redundant nodes.
-- **Double Array**: "Lookup efficiency" by reducing it to array operations.
-- **Succinct (LOUDS)**: "Memory efficiency" by representing the tree as bits.
-- In Go, choose your weapon (Radix for routing, DAT for static dictionaries, LOUDS for billions of words) based on the specific constraints of your use case.
-- Don't implement everything at once; introduce phases in the order of `BitVector -> rank/select -> LOUDS`.
+- **Radix Tree**: Combines a path of single-child nodes into a labeled edge.
+- **Double Array**: Looks up a transition by adding its label code to an offset and checking the parent; placement can leave holes.
+- **LOUDS**: Encodes tree shape as bits. Labels, terminal markers, and the navigation index still take space.
 
 ---
 
 ## What you learned
 
-- How succinct structures differ from compression: recoverable data operated on directly, at `n + o(n)` bits
-- Why replacing pointers with contiguous arrays (Double Array) or bit strings (LOUDS) improves both memory and CPU cache behavior
-- How `rank`/`select` over a bit vector reduce tree navigation to bit operations
-- The trade-off matrix: Radix Tree for routing, Double Array for static dictionaries, LOUDS for billions of entries
-- A phased adoption path: `BitVector -> rank/select -> LOUDS`, instead of implementing everything at once
+- A succinct representation aims for space close to the information-theoretic lower bound while supporting operations directly. The bound depends on what is being represented; it is not the total size of this dictionary.
+- `rank` and `select` let a tree navigator recover relationships from the shape bit vector.
+- Routing and read-only dictionaries have different needs. Compare memory, update cost, and lookup speed using your actual keys and query mix rather than choosing by dictionary size alone.
+- Build or study the layers in order: `BitVector -> rank/select -> LOUDS`.
 
 ---
 
