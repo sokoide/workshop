@@ -49,7 +49,9 @@ software/assets/epoll/epoll_http
 software/assets/epoll/pthread_http
 software/assets/epoll/epoll_compare
 software/assets/epoll/server/fake_server
-# Binaries built while following the oauth2 workshop docs (envoy-backend is tracked on purpose)
+# Envoy workshop build artifact
+infra/assets/envoy/app/envoy-backend
+# Binaries built while following the oauth2 workshop docs
 infra/assets/oauth2/api/oauth2-resource-server
 infra/assets/oauth2/client/oauth2-client
 # BBS sqlite file created on first run
