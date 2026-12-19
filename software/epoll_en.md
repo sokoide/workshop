@@ -18,7 +18,7 @@ This workshop walks through a C program that waits for three HTTP requests at th
 
 ## Setup and Run
 
-The sample lives in [`software/assets/epoll/`](assets/epoll/). Because this workshop focuses on Linux `epoll`, a Linux environment is required. This workshop does not run on macOS `kqueue` or Windows I/O Completion Ports (IOCP). Keep the two models distinct: a socket can become readable before the application issues `recv()`, or the application can issue a read first and receive a completion later. The [epoll, kqueue, and IOCP follow-up](async_io_en.md) uses the same frame to compare these two notification models.
+The sample lives in [`software/assets/epoll/`](assets/epoll/). The raw `epoll` labs require Linux. The optional Libevent example below also runs on macOS. For Windows I/O Completion Ports (IOCP), use the linked follow-up. Keep the two models distinct: a socket can become readable before the application issues `recv()`, or the application can issue a read first and receive a completion later. The [epoll, kqueue, and IOCP follow-up](async_io_en.md) uses the same frame to compare these two notification models.
 
 ```bash
 cd software/assets/epoll
@@ -169,6 +169,42 @@ Follow the trace in three phases:
 
 On Linux arm64, libc may implement `epoll_wait()` with the `epoll_pwait` system call; both names are included in the trace. Look for `getsockopt(..., SO_ERROR, [0], ...)` after the writable notification and before the first send on that fd. Stop the foreground server in terminal 1 with Ctrl-C before any later `make run` or `make compare`; those targets start their own server on the same port.
 
+## Libevent: Keep the Event Loop, Swap the OS Backend
+
+**`epoll` is a Linux kernel API; Libevent is a C library in user space.** Libevent can use epoll internally on Linux or kqueue on macOS without changing the application callback. See [backend selection in the Libevent manual](https://libevent.org/libevent-book/Ref2_eventbase.html).
+
+This gives you two practical benefits:
+
+1. **Simpler asynchronous I/O.** Libevent waits for I/O and timers and dispatches callbacks. With the optional `bufferevent` API it can also manage input and output buffers.
+2. **More portable code.** You use the same API on different operating systems instead of writing a separate event loop for each OS.
+
+It does not turn readiness into completion. In this demo, the callback still calls `recv()` after a readiness notification.
+
+| Raw epoll in this workshop                           | Libevent equivalent                                                                                                                                                                           |
+| ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Create an epoll instance and write the dispatch loop | Create an `event_base` and call `event_base_dispatch()`                                                                                                                                       |
+| Register `EPOLLIN` and keep a `data.ptr`             | Create an `EV_READ` event with `event_new()`, pass the state as the callback argument, then register it with `event_add()`                                                                    |
+| Inspect returned events and call `handle_event()`    | Libevent runs the registered callback on the event-loop thread. `EV_PERSIST` keeps the registration active after a callback                                                                   |
+| Save the bytes already read and handle EOF           | With the low-level API, this is still your code's job. `bufferevent` is an optional higher-level API for buffered I/O; it does not parse your protocol or automatically cap all queued output |
+
+Read [the complete C example](assets/epoll/libevent_readiness.c). It uses a local `socketpair()`, no HTTP server, TCP port, Go, or sleeps. After the reader has accumulated `he`, the callback lets the writer send `llo` and close. Predict whether changing the backend changes the final message.
+
+Install Libevent 2.1+ development files and `pkg-config` if needed (Debian/Ubuntu: packages `libevent-dev` and `pkg-config`; Homebrew: `libevent` and `pkgconf`). From the repository root:
+
+```bash
+make -C software/assets/epoll libevent-demo
+# Expected output (after any build lines):
+# backend: epoll     # on Linux by default, or kqueue on macOS
+# received first fragment: he
+# EOF: hello
+
+# Linux only: disable epoll for this invocation and compare
+EVENT_NOEPOLL=1 make -C software/assets/epoll libevent-demo
+# Expected: another available backend (e.g. poll), but the same two data lines
+```
+
+`event_base_get_method()` reports the backend actually selected; the available methods depend on the build and environment. Compare the data lines, not the number of callbacks. A readable stream may yield only part of a message or EOF. A slow or blocking callback also delays other callbacks on the same loop. For automatic buffering and read watermarks, see [Libevent's bufferevent guide](https://libevent.org/libevent-book/Ref6_bufferevent.html).
+
 ## Scope and Limitations
 
 - The example is limited to plain HTTP on `127.0.0.1`. It does not cover DNS, TLS, or full HTTP header parsing.
@@ -267,7 +303,7 @@ Remove the generated binaries.
 # From software/assets/epoll
 make clean
 # Expected output:
-# rm -f epoll_http pthread_http epoll_compare server/fake_server
+# rm -f epoll_http pthread_http epoll_compare server/fake_server libevent_readiness
 ```
 
 ## Summary

@@ -18,7 +18,7 @@
 
 ## 準備と実行
 
-サンプルの配置先は [`software/assets/epoll/`](assets/epoll/) です。この教材では Linux の `epoll` のみを扱うため、Linux 環境が必要です。macOS の `kqueue` や Windows の I/O Completion Ports（IOCP）は、この教材の実行には使いません。ソケットの準備を受けて `recv()` を呼ぶ形と、先に発行した読み取りの完了を受け取る形は区別してください。 続編の [epoll・kqueue・IOCP 実習](async_io_ja.md) では、同じフレームをこの 2 通りの通知で読み比べます。
+サンプルの配置先は [`software/assets/epoll/`](assets/epoll/) です。素の `epoll` の実習には Linux が必要です。後半の任意実習で使う Libevent は macOS でも動きます。Windows の I/O Completion Ports（IOCP）は続編で扱います。ソケットの準備を受けて `recv()` を呼ぶ形と、先に発行した読み取りの完了を受け取る形は区別してください。 続編の [epoll・kqueue・IOCP 実習](async_io_ja.md) では、同じフレームをこの 2 通りの通知で読み比べます。
 
 ```bash
 cd software/assets/epoll
@@ -169,6 +169,42 @@ strace -e trace=epoll_create1,epoll_ctl,epoll_wait,epoll_pwait,connect,getsockop
 
 Linux arm64 では libc が `epoll_wait()` をシステムコール `epoll_pwait` で実装する場合があるため、両方を指定しています。同じ fd で、書き込み可能の通知と最初の送信の間に `getsockopt(..., SO_ERROR, [0], ...)` があることを確認します。次の `make run` や `make compare` も同じポートでサーバーを起動するので、先にターミナル 1 のサーバーを Ctrl-C で停止します。
 
+## Libevent：同じイベントループのコードで OS の待ち方を切り替える
+
+**`epoll` は Linux カーネルの API、Libevent はユーザー空間の C ライブラリです。** アプリ側のコールバックを変えずに、Linux では内部で epoll、macOS では kqueue を使えます。[バックエンド選択の公式解説](https://libevent.org/libevent-book/Ref2_eventbase.html)を参照してください。
+
+Libevent を使う主な利点は 2 つです。
+
+1. **非同期 I/O を簡単にする。** I/O やタイマーを待ち、対応するコールバックを呼ぶ処理を任せられます。`bufferevent` を使えば、読み書きのバッファ管理も任せられます。
+2. **移植性を高める。** OS ごとにイベントループを書き直さず、同じ API を使えます。
+
+読み取り可能の通知が I/O 完了の通知に変わるわけではありません。この例でも通知を受けてから、コールバック内で `recv()` を呼びます。
+
+| この教材の素の epoll                         | Libevent での対応                                                                                                                                                    |
+| -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| epoll を作り、待機と振り分けを自分で書く     | `event_base` を作り、`event_base_dispatch()` でループを動かす                                                                                                        |
+| `EPOLLIN` と `data.ptr` を登録する           | `event_new()` で `EV_READ` を指定し、接続の状態をコールバック引数に渡し、`event_add()` で登録する                                                                    |
+| 返ったイベントを見て `handle_event()` を呼ぶ | Libevent がループを動かすスレッドでコールバックを呼ぶ。`EV_PERSIST` なら呼び出し後も登録が残る                                                                       |
+| 受信済みのバイト数を保持し、EOF を処理する   | 低レベル API では引き続きアプリの仕事。上位 API の `bufferevent` はバッファ付き I/O を提供するが、プロトコルの解析や送信待ちデータ全体の上限制御までは自動で行わない |
+
+[実行できる C コード](assets/epoll/libevent_readiness.c)では、同じプロセス内の `socketpair()` を使うので、HTTP サーバー、TCP ポート、Go、sleep は不要です。受信側が `he` を読み終えてから、送信側が `llo` を送って閉じます。待ち方を切り替えたとき、最後に見えるメッセージは変わるか予想してください。
+
+Libevent 2.1 以上の開発用ファイルと `pkg-config` が必要です（Debian/Ubuntu は `libevent-dev` と `pkg-config`、Homebrew は `libevent` と `pkgconf`）。リポジトリのルートから実行します。
+
+```bash
+make -C software/assets/epoll libevent-demo
+# 期待される結果（ビルド行を除く）:
+# backend: epoll     # 通常は Linux で epoll、macOS で kqueue
+# received first fragment: he
+# EOF: hello
+
+# Linux のみ：この実行だけ epoll を無効にして比較
+EVENT_NOEPOLL=1 make -C software/assets/epoll libevent-demo
+# 期待される結果: 別のバックエンド（例: poll）でも、続く 2 行は同じ
+```
+
+`event_base_get_method()` は実際に選ばれたバックエンドを返します。どれが選べるかはビルドと実行環境で変わります。比較するのは受信したデータで、コールバックの回数ではありません。読み取り可能でも、メッセージの一部や EOF しか返らないことがあります。また、コールバック内で長く計算したり待ったりすると、同じループの処理が止まります。バッファリングと読み取りの水位制御については、[bufferevent の公式解説](https://libevent.org/libevent-book/Ref6_bufferevent.html)を参照してください。
+
 ## この例の範囲と注意点
 
 - 例は `127.0.0.1` の平文 HTTP に限定しています。DNS、TLS、HTTP ヘッダーの完全な解析は扱いません。
@@ -267,7 +303,7 @@ make compare COUNT=100
 # software/assets/epoll で実行
 make clean
 # 期待される結果:
-# rm -f epoll_http pthread_http epoll_compare server/fake_server
+# rm -f epoll_http pthread_http epoll_compare server/fake_server libevent_readiness
 ```
 
 ## まとめ

@@ -49,6 +49,7 @@ software/assets/epoll/epoll_http
 software/assets/epoll/pthread_http
 software/assets/epoll/epoll_compare
 software/assets/epoll/server/fake_server
+software/assets/epoll/libevent_readiness
 # Envoy workshop build artifact
 infra/assets/envoy/app/envoy-backend
 # Binaries built while following the oauth2 workshop docs
