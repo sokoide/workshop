@@ -28,10 +28,14 @@ function failure(args, input, pattern) {
 try {
   mkdirSync(join(cwd, "build", "timings"), { recursive: true });
   success(["sum"], "3 4\n", "7\n");
-  failure(["sum"], "1 x\n", /expected two durations in whole seconds/);
+  success(["sum"], "65535 65535", "131070\n");
+  for (const input of ["1 x", "3", "1 2 3", "-1 4", "65536 1", "1 2" + " ".repeat(126)]) {
+    failure(["sum"], input, /expected two durations in whole seconds/);
+  }
   failure(["save"], "3 4\n", /cannot save \/timings\/last\.txt/);
   success(["--timings", "save"], "3 4\n", "7\n");
   assert.equal(readFileSync(join(cwd, "build", "timings", "last.txt"), "utf8"), "7\n");
+  success(["sum"], "6 4", "10\n");
   failure(["load"], "", /cannot load \/timings\/last\.txt/);
   success(["--timings", "load"], "", "7\n");
   console.log("PASS: stdin, save, preopen off/on, and reload in a fresh instance");

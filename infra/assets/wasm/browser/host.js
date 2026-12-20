@@ -1,8 +1,9 @@
 // This key belongs only to this workshop. Never clear all storage for an origin.
 const key = "workshop.wasm.ci-timing.v1";
-const budgetSeconds = 10;
 const $ = (id) => document.getElementById(id);
 const valid = (n) => Number.isInteger(n) && n >= 0 && n <= 99;
+
+const inputs = () => [$("build").valueAsNumber, $("test").valueAsNumber];
 
 async function start() {
   const response = await fetch("../core/build/duration.wasm");
@@ -15,9 +16,8 @@ async function start() {
   const sumSeconds = instance.exports.sumSeconds;
   if (typeof sumSeconds !== "function") throw new Error("Expected function export: sumSeconds");
   $("module").textContent = `Ready · imports: ${WebAssembly.Module.imports(module).length} · export: sumSeconds`;
-  $("limit").textContent = `${budgetSeconds} s`;
-  const inputs = () => [$("build").valueAsNumber, $("test").valueAsNumber];
   const draw = ([build, test]) => {
+    const budgetSeconds = Number($("limit").value);
     const total = sumSeconds(build, test);
     $("total").textContent = `${total} s`;
     $("budget").textContent = total > budgetSeconds ? "Over budget" : "Within budget";
@@ -32,6 +32,11 @@ async function start() {
     $("budget").textContent = "—";
     $("notice").textContent = "";
   };
+  bindStorage(draw);
+  $("controls").disabled = false;
+}
+
+function bindStorage(draw) {
   // Browser policy/quota and invalid saved data should not disable Calculate.
   const storageAction = (action) => () => {
     try { action(); }
@@ -57,7 +62,6 @@ async function start() {
     localStorage.removeItem(key);
     $("notice").textContent = "Removed this lab’s saved inputs.";
   });
-  $("controls").disabled = false;
 }
 
 start().catch((err) => { $("module").textContent = `Cannot start: ${err.message}`; });

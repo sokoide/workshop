@@ -8,41 +8,55 @@
 
 ## Goal
 
-A CI build takes 3 seconds and its tests take 4 seconds. Let Wasm add them and Node.js display 7 seconds. In the next lab you will hand the **same binary** to a browser. That sum is the elapsed time only if the stages run sequentially without gaps. If they start together and run in parallel, those same durations give 4 seconds of elapsed time, not 7.
-
-WebAssembly and Wasm are two names for the same thing. WAT is the human-readable text format for a module; `.wasm` is the binary format. WASI is a separate layer. You don't need it to add two numbers.
-
-```mermaid
-flowchart LR
-    A["duration.wat"] -->|wat2wasm| B["duration.wasm"]
-    B -->|engine validates and compiles| C["Module"]
-    C -->|instantiate| D["Instance"]
-    E["Node.js host"] -->|"exports.sumSeconds(3, 4)"| D
-    D -->|"7"| E
-```
+Build takes 3 seconds and Test takes 4. Run them back to back and you wait 7 seconds. Start both together and you wait 4. Use WebAssembly (Wasm) to compute the **sequential total**, then see whether two jobs using the same code mix up their totals.
 
 ## Prerequisites
 
-- Open one terminal at the repository root. After the first command, work from `infra/assets/wasm/core` in the same shell.
-- Node.js 22+ with npm and GNU Make 3.81+. If WABT's `wat2wasm` and `wasm2wat` are not on your PATH, install version 1.0.39 locally as shown below. Only the first download needs network access. No admin privileges, cloud cost or prerequisite workshop.
+Use Node.js 22+ with npm and GNU Make 3.81+. Start at the repository root and keep the same terminal. `make tools` installs WABT 1.0.39 under `build/tools` and needs a network connection for the first download. Skip it if you have `wat2wasm` and `wasm2wat`.
 
 ## Steps
 
-### STEP 1: Assemble WAT and trace the addition
+### STEP 1: Get your first seven seconds
 
 ```sh
 cd infra/assets/wasm/core
-make tools                 # optional if WABT is on PATH
+make tools
 make build
-od -An -tx1 -N8 build/duration.wasm
-# Expected output: 00 61 73 6d 01 00 00 00
-make -s inspect
-# Expected output (excerpt): local.get 0, local.get 1, i32.add, (export "sumSeconds" (func 0))
+node sum.mjs 3 4
+# Output: 7
+node sum.mjs 6 4
+# Output: 10
 ```
 
-The first four bytes are Wasm's magic number. The next four encode binary format version 1, **not** a WASI version. The `inspect` target uses `wasm2wat` to disassemble the binary. Losing parameter names or comments does not change what the instructions do.
+`make build` runs `wat2wasm` to turn the text in [duration.wat](assets/wasm/core/duration.wat) into `build/duration.wasm`. Here is the entire function.
 
-The [complete duration.wat](assets/wasm/core/duration.wat) takes two 32-bit integers and returns one. Trace `sumSeconds(3, 4)` with the top of the operand stack on the right:
+```wat
+(module
+  (func (export "sumSeconds") (param $buildSeconds i32) (param $testSeconds i32) (result i32)
+    local.get $buildSeconds
+    local.get $testSeconds
+    i32.add))
+```
+
+`param` declares an argument, `result` the return type, and `i32` a 32-bit integer. Find the name exposed by `export` in the host script [sum.mjs](assets/wasm/core/sum.mjs).
+
+```js
+const bytes = await readFile("build/duration.wasm");
+const { instance } = await WebAssembly.instantiate(bytes, {});
+console.log(instance.exports.sumSeconds(...args));
+```
+
+`args` holds the two command-line values as numbers, `[3, 4]`. `readFile` reads bytes and `instantiate` creates a runnable instance. The second argument is `{}` because this module requests no external functions or other imports. `...args` passes the numbers as two arguments.
+
+### STEP 2: Trace three instructions and find the limit
+
+```sh
+od -An -tx1 -N8 build/duration.wasm
+# Output: 00 61 73 6d 01 00 00 00
+make -s inspect
+```
+
+The first four bytes identify Wasm. The next four give format version 1. `inspect` runs `wasm2wat`. Parameter names can disappear, so follow their indices. For `sumSeconds(3, 4)`, follow the stack of intermediate values. Push and pop at the right end.
 
 | Instruction   | Operand stack afterward | Explanation                                        |
 | ------------- | ----------------------- | -------------------------------------------------- |
@@ -51,14 +65,72 @@ The [complete duration.wat](assets/wasm/core/duration.wat) takes two 32-bit inte
 | `local.get 1` | `[3, 4]`                | Push the second parameter.                         |
 | `i32.add`     | `[7]`                   | Pop two values and push their sum.                 |
 
+The 7 left on the stack becomes the return value. Which of these two sums will JS display as negative?
+
+```sh
+node sum.mjs 255 1
+node sum.mjs 2147483647 1
+```
+
 ### ✅ Checkpoint
 
-- [ ] Inspect the binary header and find the three instructions in the disassembly.
-- [ ] In JS, `2147483647 + 1` gives 2147483648. What does this export return? Hint: `i32.add` keeps the low 32 bits, and JS sees the returned `i32` as signed (−2147483648).
+- [ ] Did you get 256 and −2147483648? `i32.add` keeps the low 32 bits. JS interprets the second result, `0x80000000`, as a signed integer.
 
-### STEP 2: Compare the same addition on x86-64, 68000, and 6502
+### STEP 3: Record stages in order A, B, A
 
-Don't count instructions. Track **where the inputs, result, and carry live**. The WAT in Step 1 pushes its parameters from locals onto a typed operand stack. The three CPU examples below also compute 3 + 4, but use registers differently. These are explanatory excerpts without function entry, return, or output code.
+Now [pipeline.wat](assets/wasm/core/pipeline.wat) tracks a running total and count. Will the last A in [observe.mjs](assets/wasm/core/observe.mjs) report 7 or 9?
+
+```js
+import { openJob } from "./pipeline.mjs";
+
+const a = await openJob((n) => console.log("A:", n));
+const b = await openJob((n) => console.log("B:", n));
+a.addStageSeconds(3);
+b.addStageSeconds(2);
+a.addStageSeconds(4);
+console.log("A average:", a.averageStageSeconds());
+```
+
+```sh
+node observe.mjs
+# Output:
+# A: 3
+# B: 2
+# A: 7
+# A average: 3
+```
+
+[pipeline.mjs](assets/wasm/core/pipeline.mjs) uses `compile(bytes)` once to create a reusable Module. Each `openJob` calls `instantiate` to get an Instance with its own `$elapsed` and `$count` starting at zero. A totals 3 + 4. Unsigned integer division (`i32.div_u`) gives a quotient of 3 for 7 ÷ 2.
+
+JS calls the export `addStageSeconds`. Wasm calls back through the import `host.onElapsed`, passing the total. The JS callback adds the job name and prints it.
+
+**Try it.** Change `b.addStageSeconds(2)` to `a.addStageSeconds(2)` in `observe.mjs` and rerun `node observe.mjs`. A reports 3, 5, 9. The average stays at 3 because 9 ÷ 3 also gives 3. Restore `b` before the next test.
+
+### STEP 4: When did it fail?
+
+```sh
+make -s test
+# Expected output (last line): bad-stack.wat: rejected (type mismatch)
+cat build/bad-stack.log
+# Expected output (excerpt): type mismatch in i32.add
+```
+
+The [tests](assets/wasm/core/test.mjs) and Makefile check for these three errors. Expect `make` to print their names and exit successfully.
+
+| Phase         | Example from this lab                                                                                        | Observation                                                                                                             |
+| ------------- | ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| Validation    | [bad-stack.wat](assets/wasm/core/bad-stack.wat) passes an `i32` and an `f32` to `i32.add`.                   | WABT rejects the type mismatch. Nothing runs.                                                                           |
+| Instantiation | Pass `{ host: {} }` to the valid pipeline module.                                                            | The required function is missing. JS reports a `LinkError`.                                                             |
+| Execution     | Ask the valid function to divide the total duration by the number of recorded stages using integer division. | Job A averages 3 whole seconds. A job with no recorded stages traps on division by zero, producing a JS `RuntimeError`. |
+
+### ✅ Checkpoint
+
+- [ ] Explain why correctly typed instructions can still trap on some inputs.
+- [ ] Where could you handle a job without any samples? The host could display “no timing data” and skip the call. Wasm validation does not know the application’s rules.
+
+### Optional: Follow the same addition on a CPU
+
+Read these snippets without running them. The Wasm stack describes data flow. The engine chooses physical storage. Where does each CPU snippet leave the 7?
 
 **x86-64 (GNU as, Intel syntax, destination first)**: Both `EAX` and `ECX` are 32 bits. The result, 7, stays in `EAX`.
 
@@ -98,79 +170,13 @@ lda #$00
 adc #$00
 ```
 
-Now `A:X = $01:$00`, or 256. For a 32-bit result, repeat across four bytes, low to high, and store the result in RAM or another suitable location. Wasm's `i32.add` expresses that width in one instruction and does not expose a CPU-style carry flag to later Wasm instructions.
-
-The WAT operand stack is part of the **validation and execution model**. It does not require a RAM access for each instruction; an engine can keep values in native registers. It is not the 6502 hardware stack where `JSR` saves return addresses; the `ADC` above does not use that stack. The registers in these snippets are illustrative choices. A real native function must agree with its caller on an ABI, including arguments, results, and which registers must be preserved. In this lab the Wasm export `sumSeconds(i32, i32) -> i32` defines the boundary with JS.
-
-Check the 32-bit Wasm result directly:
-
-```sh
-node --input-type=module -e '
-  import { readFileSync } from "node:fs";
-  const { instance } = await WebAssembly.instantiate(readFileSync("build/duration.wasm"), {});
-  console.log(instance.exports.sumSeconds(255, 1));
-'
-# Expected output: 256
-```
-
-For the instruction details see [Intel: ADD](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html), [Motorola: MOVEQ / ADD](https://www.nxp.com/docs/en/reference-manual/M68000PRM.pdf), and [MOS Technology: ADC / CLC / CLD](https://www.bitsavers.org/components/mosTechnology/6500-50A_MCS6500pgmManJan76.pdf). The excerpts were checked in separate test wrappers using Rosetta (x86-64), QEMU (68000), and sim65 (6502). None of those tools is needed for the lab’s `make test`. An ARM64 Mac does not execute these instruction sets directly.
-
-### ✅ Checkpoint
-
-- [ ] What happens to 3 + 4 if `C` is already 1 before `ADC #$04`? Hint: `ADC` computes 3 + 4 + 1.
-- [ ] What breaks if you insert `CLC` after `TAX` in the two-byte example? The low byte stays zero, but it loses the carry into the high byte, giving 0 instead of 256.
-
-### STEP 3: Track two CI jobs using one Module
-
-```sh
-node observe.mjs
-# Expected output:
-# imports: none; exports: sumSeconds
-# Build 3s + Test 4s = 7s
-# host.onElapsed absent: LinkError
-# host observed: job A=3,7 job B=2
-# 7 / 2 = 3 (whole seconds); no samples (0 / 0): RuntimeError
-```
-
-In the [complete host program](assets/wasm/core/observe.mjs), `WebAssembly.compile(bytes)` returns a reusable **Module**. Instantiation makes **exports** available to call through `instance.exports`. Our first function, `sumSeconds`, requires no imports and retains no timings.
-
-Compare the [complete pipeline.wat](assets/wasm/core/pipeline.wat). It keeps the total seconds and the number of recorded stages in mutable globals. After each new stage it passes the updated total to an **import**, `host.onElapsed`. The host makes two **Instances** from one Module and records each job’s notifications in a separate array. Job B starts at zero even after Job A reaches seven seconds, because each instance has its own internally defined globals. This differs from a design that explicitly imports shared state.
-
-### ✅ Checkpoint
-
-- [ ] Job A reports `3,7` and job B reports `2`, so their totals don’t mix.
-- [ ] Which side implements `host.onElapsed`? WAT declares it, JS implements it. The module didn't print directly to the terminal.
-
-### STEP 4: Distinguish a type error from a runtime trap
-
-```sh
-make -s test
-# Expected output (last line): bad-stack.wat: rejected (type mismatch)
-cat build/bad-stack.log
-# Expected output (excerpt): type mismatch in i32.add
-```
-
-Identify **when** each failure happens. The test checks all three cases:
-
-| Phase         | Example from this lab                                                                                        | Observation                                                                                                             |
-| ------------- | ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
-| Validation    | [bad-stack.wat](assets/wasm/core/bad-stack.wat) passes an `i32` and an `f32` to `i32.add`.                   | WABT rejects the type mismatch. Nothing runs.                                                                           |
-| Instantiation | Pass `{ host: {} }` to the valid pipeline module.                                                            | The required function is missing. JS reports a `LinkError`.                                                             |
-| Execution     | Ask the valid function to divide the total duration by the number of recorded stages using integer division. | Job A averages 3 whole seconds. A job with no recorded stages traps on division by zero, producing a JS `RuntimeError`. |
-
-### ✅ Checkpoint
-
-- [ ] Explain why correctly typed instructions can still trap on some inputs.
-- [ ] Where could you handle a job without any samples? The host could display “no timing data” and skip the call. Wasm validation does not know the application’s rules.
+`A:X = $01:$00` gives 256. Insert `CLC` after `TAX` and the high byte loses the carry, giving zero. Wasm’s `i32.add` exposes no carry flag. Try the [8086 lab](../software/8086_en.md) to work with registers.
 
 ## What you learned
 
-- Wasm describes data flow on an operand stack instead of naming CPU registers. With eight-bit addition, use the carry to propagate a larger result into the next byte.
-- WAT and the Wasm binary can express the same instructions. A valid binary need not finish normally on every input.
-- Reuse a Module; keep internally defined mutable state separate per Instance.
-- An export is the host's entry point; an import declares something the module needs from outside.
-- These integer-only modules use locals and globals, not [linear memory](glossary_en.md#wasm-linear-memory). To pass a string, for example, the host could write UTF-8 bytes to the module’s exported memory and pass the byte offset and byte length to a Wasm function. Both sides must agree on the encoding and which byte range to use.
-- Continue to [Run the same Wasm in a browser](wasm_browser_en.md). Keep `build/duration.wasm` if continuing. To resume, verify that `make -s test` passes in this directory.
+- `local.get` pushes a value. `i32.add` consumes two and pushes their sum. These integer examples need no [linear memory](glossary_en.md#wasm-linear-memory).
+- A Module holds code. Each Instance here has its own state. JS calls an export and Wasm calls back through an import.
+- Keep `build/duration.wasm` for [the browser lab](wasm_browser_en.md). Open a new terminal at the repository root.
 
 ## Troubleshooting
 
@@ -194,3 +200,4 @@ make clean
 - [WebAssembly Core Specification](https://webassembly.github.io/spec/core/)
 - [W3C: WebAssembly JavaScript Interface](https://www.w3.org/TR/wasm-js-api-2/)
 - [WebAssembly Binary Toolkit (WABT)](https://github.com/WebAssembly/wabt)
+- [Intel: ADD](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html), [Motorola: MOVEQ / ADD](https://www.nxp.com/docs/en/reference-manual/M68000PRM.pdf), and [MOS Technology: ADC / CLC / CLD](https://www.bitsavers.org/components/mosTechnology/6500-50A_MCS6500pgmManJan76.pdf)

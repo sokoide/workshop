@@ -8,7 +8,7 @@
 
 ## ゴール
 
-CI の Build に 3 秒、Test に 4 秒かかり、順に実行するとこの 2 ステージで 7 秒です。並列に実行すると、足し算では実際の経過時間は求まりません。WASI コマンドの終了後もこの合計を読み戻せるでしょうか。合計を一度保存し、**同じモジュール**を 2 回起動します。変えるのは、起動時にホストがゲストにディレクトリを渡すかどうかだけです。
+CI の Build が 3 秒、Test が 4 秒。直列の合計 7 秒をファイルに保存します。`cat` で読めるのに、保存したプログラム自身が読み込めないのはなぜでしょうか。起動オプションを 1 つ変えて確かめます。
 
 ```mermaid
 flowchart LR
@@ -25,40 +25,56 @@ flowchart LR
 
 ## 実習ステップ
 
-### STEP 1: OS ではなくインターフェースを指定してビルドする
+### STEP 1: 標準入力だけで 7 秒を出す
 
 ```sh
 cd infra/assets/wasm/wasi
 make
 printf '3 4\n' | node host.mjs sum
-# 期待される結果: 7（標準エラーには Node の ExperimentalWarning が出ることがあります）
+# Output: 7
+printf '0 4\n' | node host.mjs sum
+# Output: 4
 ```
 
-`make` のビルドコマンドは `GOOS=wasip1 GOARCH=wasm go build -trimpath -o build/duration.wasm .` です。[ゲスト](assets/wasm/wasi/main.go)は標準入力から Build と Test の所要時間を整数の秒数で読み、標準出力に合計を書きます。[ホスト](assets/wasm/wasi/host.mjs)は `wasi_snapshot_preview1` という名前で要求された関数を渡してコマンドを起動し、終了コードをシェルに返します。この入出力にはディレクトリは必要ありません。
+`make` は `GOOS=wasip1 GOARCH=wasm` で [main.go](assets/wasm/wasi/main.go) を WASI Preview 1 向けにビルドします。第 1 回と同名の `duration.wasm` ですが、こちらは Go 製の別のコマンドです。
+
+1. `printf` が 2 つの整数を標準入力に送ります。各 0〜65535 秒、入力全体で 128 バイトまでです。
+2. Node.js の [host.mjs](assets/wasm/wasi/host.mjs) が `wasi.getImportObject()` で入出力関数を渡し、`wasi.start(instance)` でゲストを起動します。
+3. Go の `readTotal` が合計し、`sum` は標準出力へ書きます。`ExperimentalWarning` は Node.js の標準エラー出力です。
 
 ### ✅ チェックポイント
 
-- [ ] 入力を `0 4` に変えるとどうなるか予測し、試してみましょう。再ビルドは必要ですか？（不要です。所要時間は実行時に渡しています。）
+- [ ] 入力だけで結果が変わりました。ファイルを渡さずに計算できます。では `save` もできるでしょうか。
 
-### STEP 2: ホストが渡す専用ディレクトリに合計時間を保存する
+### STEP 2: ファイルが書けない理由を探す
 
 ```sh
 mkdir -p build/timings
+printf '3 4\n' | node host.mjs save || printf 'exit=%s\n' "$?"
+# Output: cannot save /timings/last.txt: ... exit=1
 printf '3 4\n' | node host.mjs --timings save
-# 期待される結果: 7
+# Output: 7
 cat build/timings/last.txt
-# 期待される結果: 7
+# Output: 7
 ```
 
-`--timings` は Node や WASI のオプションではなく、**教材のホストスクリプト**のオプションです。ゲストが使えるディレクトリのハンドルを起動時に渡す方式を _preopen_ といいます。ゲストが `/timings` と呼ぶディレクトリの実体は、ホストのカレントディレクトリにある `build/timings` です。コマンドはその中の `last.txt` にだけ書きます。`save` を繰り返すと、この練習用ファイルを上書きします。リポジトリ全体やホームではなく、実習専用のディレクトリを渡してください。
+ディレクトリは最初から存在します。違いは教材のホストが `--timings` を受け取ったときだけ、起動時にディレクトリをゲストに渡すことです。これを **preopen** と呼びます。
+
+```js
+preopens: withTimings ? { "/timings": resolve("build/timings") } : {},
+```
+
+Go の `os.WriteFile` が使う `/timings/last.txt` は、ホストでは `build/timings/last.txt` です。`save` は毎回このファイルを上書きします。実習専用のディレクトリを使ってください。
 
 ### ✅ チェックポイント
 
-- [ ] Node の終了後にファイルを探しましょう。合計時間が残っているのはホストのファイルシステムです。`duration.wasm` やインスタンスの線形メモリに書き戻されたわけではありません。
+- [ ] 次は `sum` で 10 秒を出します。その後 `load` が返すのは 7 と 10 のどちらでしょうか。
 
 ### STEP 3: ディレクトリを渡さない場合と渡す場合を比較する
 
 ```sh
+printf '6 4\n' | node host.mjs sum
+# Output: 10
 node host.mjs load || printf 'exit=%s\n' "$?"
 # 期待される結果: cannot load /timings/last.txt: ... に続いて exit=1
 node host.mjs --timings load
@@ -75,10 +91,9 @@ make test
 
 ## 学んだこと
 
-- **OS イメージではなく、持ち運べるインターフェース。** システム VM はゲスト OS を起動し、一般的な Linux コンテナは Linux カーネルを共有します。この教材ではエンジンが Wasm を実行し、必要な関数はホストが提供します。Linux の実行ファイルや任意のシステムコールがそのまま動くわけではありません。[コンテナランタイム](container_runtime_ja.md)とも比較してください。
-- **ABI（バイナリからホストを呼ぶ取り決め）を合わせる。** Go の `wasip1` が生成するのは、WASI 0.1／Preview 1 を使うコアモジュールです。WASI 0.2 は WIT でインターフェースを記述し、Component Model を使います。拡張子 `.wasm` だけではどちらか判断できません。この教材の生成物はコンポーネントではありません。
-- **保存場所はホストが用意する。** 今回は実ディレクトリを割り当てました。WASI 自体は DOM やブラウザの `localStorage` を提供しません。Web アプリで保存するには、たとえば JavaScript 経由で IndexedDB に読み書きする実装が必要です。ブラウザの WASI アダプターがメモリ上だけにファイルを置くなら、再読み込みで消えます。[ブラウザをホストにした前章](wasm_browser_ja.md)と比較してください。
-- **検証の範囲。** ここで扱うのは信頼できるゲストの通常のファイル操作です。Node の公式文書は、信頼できないコードの隔離に `node:wasi` を使わないよう明記しています。
+- `sum` は表示だけ、`save` は保存もします。最後に保存した 7 はホストのファイルに残り、新しい Instance でも同じ対応づけで読めます。
+- [ブラウザー版](wasm_browser_ja.md) は入力 2 つをオリジン別に保存し、今回は合計だけをファイルに保存します。どちらも保存先を用意するのはホストです。
+- Go の `wasip1` は WASI Preview 1 の関数を要求します。信頼できる教材だけを実行してください。`node:wasi` は未知のコードを安全に隔離する用途には使えません。
 
 ## トラブルシューティング
 

@@ -12,13 +12,14 @@
       <legend>Step durations (0–99 seconds each)</legend>
       <label>Build (s) <input id="build" type="number" min="0" max="99" step="1" value="3" required></label>
       <label>Test (s) <input id="test" type="number" min="0" max="99" step="1" value="4" required></label>
+      <label>Budget (s) <select id="limit"><option>10</option><option>12</option></select></label>
       <button type="submit">Calculate</button>
       <button id="save" type="button">Save inputs</button>
       <button id="restore" type="button">Restore inputs</button>
       <button id="forget" type="button">Forget saved inputs</button>
     </fieldset>
     <p>Total: <output id="total" for="build test">—</output></p>
-    <p>Budget (<span id="limit">—</span>): <output id="budget" for="build test">—</output></p>
+    <p>Verdict: <output id="budget" for="build test limit">—</output></p>
     <p id="notice" role="status"></p>
   </form>
 </main>

@@ -20,7 +20,7 @@ inspect: build/duration.wasm
 	"$(WASM2WAT)" $<
 
 test: build
-	$(NODE) observe.mjs
+	$(NODE) test.mjs
 	@command -v "$(WAT2WASM)" >/dev/null || exit 1; \
 	if "$(WAT2WASM)" bad-stack.wat -o build/bad-stack.wasm >build/bad-stack.log 2>&1; then \
 	  echo "ERROR: type-invalid module compiled"; exit 1; \

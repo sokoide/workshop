@@ -10,6 +10,9 @@ import (
 	"strings"
 )
 
+var errInput = errors.New("expected two durations in whole seconds (0..65535)")
+var errUsage = errors.New("usage: duration sum|save|load")
+
 const timingFile = "/timings/last.txt"
 
 func readTotal(r io.Reader) (uint64, error) {
@@ -19,13 +22,13 @@ func readTotal(r io.Reader) (uint64, error) {
 	}
 	fields := strings.Fields(string(b))
 	if len(b) > 128 || len(fields) != 2 {
-		return 0, errors.New("expected two durations in whole seconds (0..65535)")
+		return 0, errInput
 	}
 	var total uint64
 	for _, field := range fields {
 		n, err := strconv.ParseUint(field, 10, 16)
 		if err != nil {
-			return 0, errors.New("expected two durations in whole seconds (0..65535)")
+			return 0, errInput
 		}
 		total += n
 	}
@@ -34,32 +37,32 @@ func readTotal(r io.Reader) (uint64, error) {
 
 func run(args []string) error {
 	if len(args) != 1 {
-		return errors.New("usage: duration sum|save|load")
+		return errUsage
 	}
+	var result []byte
 	switch args[0] {
 	case "sum", "save":
 		total, err := readTotal(os.Stdin)
 		if err != nil {
 			return err
 		}
-		result := fmt.Sprintf("%d\n", total)
+		result = fmt.Appendf(nil, "%d\n", total)
 		if args[0] == "save" {
-			if err := os.WriteFile(timingFile, []byte(result), 0600); err != nil {
+			if err := os.WriteFile(timingFile, result, 0o600); err != nil {
 				return fmt.Errorf("cannot save %s: %w", timingFile, err)
 			}
 		}
-		_, err = fmt.Print(result)
-		return err
 	case "load":
-		b, err := os.ReadFile(timingFile)
+		var err error
+		result, err = os.ReadFile(timingFile)
 		if err != nil {
 			return fmt.Errorf("cannot load %s: %w", timingFile, err)
 		}
-		_, err = os.Stdout.Write(b)
-		return err
 	default:
-		return errors.New("usage: duration sum|save|load")
+		return errUsage
 	}
+	_, err := os.Stdout.Write(result)
+	return err
 }
 
 func main() {

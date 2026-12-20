@@ -21,9 +21,9 @@ flowchart LR
 
 ## Prerequisites
 
-- Build `duration.wasm` in Part 1, or follow its tool setup before starting here.
-- Python 3.9+, Make, curl, and a browser supporting the WebAssembly streaming API and Web Storage (e.g., Chromium 158). No cloud resources or accounts.
-- Run shell commands from the repository root. Complete files: [index.html](assets/wasm/browser/index.html) and [host.js](assets/wasm/browser/host.js).
+- Open two terminals at the repository root. Use Python 3.9+, Make, curl and a recent Chrome or Firefox.
+- Starting here? Use Node.js 22+ with npm and run `make -C infra/assets/wasm/core tools` in terminal A. Skip this if you kept the build from Part 1.
+- [index.html](assets/wasm/browser/index.html) supplies the form. [host.js](assets/wasm/browser/host.js) connects it to Wasm and storage.
 
 ## Steps
 
@@ -44,37 +44,47 @@ curl -sI http://127.0.0.1:8765/core/build/duration.wasm
 # Expected output: 200 OK and Content-type: application/wasm
 ```
 
-On the same machine, open `http://127.0.0.1:8765/browser/` in a browser. The page passes the HTTP response to `WebAssembly.instantiateStreaming(response, {})`. The engine can start compiling before the download finishes. The result contains a compiled `module` and its `instance`. Call exported functions through `instance.exports`. The correct file extension alone is insufficient: the server must send the right MIME type.
+On the same machine, open [http://127.0.0.1:8765/browser/](http://127.0.0.1:8765/browser/) in a browser. The page passes the HTTP response to `WebAssembly.instantiateStreaming(response, {})`. The engine can start compiling before the download finishes. The result contains a compiled `module` and its `instance`. Call exported functions through `instance.exports`. The correct file extension alone is insufficient: the server must send the right MIME type.
 
 ### ✅ Checkpoint
 
 - [ ] The page shows `Ready · imports: 0 · export: sumSeconds`.
 - [ ] Why is an empty import object (`{}`) enough? (Hint: [duration.wat](assets/wasm/core/duration.wat) only adds two numbers and does not call a host function.)
 
-### STEP 2: Calculate sequential CI duration and compare with the budget
+### STEP 2: Get under budget without changing the total
 
-Keep **Build (s)** at **3** and **Test (s)** at **4**, then press **Calculate**. The total is **7 s** and the verdict is **Within budget**. Change Build to **8**: both results clear; the next calculation shows **12 s** and **Over budget**. This excerpt shows the division between guest computation and host policy:
+Keep Test at **4**. Set Build and Budget for each row, then press **Calculate**. Predict what will change in the last row.
+
+| Build | Budget | Total | Verdict       |
+| ----- | ------ | ----- | ------------- |
+| 3     | 10     | 7 s   | Within budget |
+| 6     | 10     | 10 s  | Within budget |
+| 7     | 10     | 11 s  | Over budget   |
+| 8     | 10     | 12 s  | Over budget   |
+| 8     | 12     | 12 s  | Within budget |
+
+In `draw` in `host.js`, `$` looks up a page element by ID and `sumSeconds` refers to `instance.exports.sumSeconds`.
 
 ```js
-const { instance } = await WebAssembly.instantiateStreaming(response, {});
-const total = instance.exports.sumSeconds(8, 4);
-document.querySelector("#total").textContent = `${total} s`;
-document.querySelector("#budget").textContent =
+const budgetSeconds = Number($("limit").value);
+const total = sumSeconds(build, test);
+$("total").textContent = `${total} s`;
+$("budget").textContent =
   total > budgetSeconds ? "Over budget" : "Within budget";
 ```
 
-The signature is `(i32, i32) -> i32`. JS numbers are converted to i32 arguments, and the result comes back as a number. That signature does not express this lab’s rule “whole seconds from 0 to 99 per step.” HTML and host JS validate inputs and update the page. The 10-second budget is a dashboard policy, not hard-coded into Wasm. Adding the two durations measures elapsed time only for consecutive steps with no gap or overhead; overlapping steps do not add up to wall time.
+Only Build and Test reach Wasm. JS converts the selected budget to a number and compares with `>`, so equality passes.
 
 ### ✅ Checkpoint
 
-- [ ] **8 s + 4 s = 12 s** is over budget. Entering **3.5** clears both results and prevents calculation.
-- [ ] If you raise the policy from 10 s to 12 s, does the Wasm file change? (No. At 12 s, the same total is now within budget.)
+- [ ] Enter **3.5** for Build. The result clears and calculation is blocked. In `index.html`, `min="0" max="99" step="1"` requires whole seconds.
+- [ ] Reset Build to **8** and Budget to **10**. What will the dashboard save for this 12-second run?
 
 ### STEP 3: Compare saved state across reloads and origins
 
-1. Click **Forget saved inputs**, then **Restore inputs**: the page reports `No saved inputs.` Enter **8** in Build and **4** in Test, then press **Calculate**. There is still nothing to restore.
-2. Press **Save inputs**, then change Build to **1**. Reload and press **Restore inputs**. You get the saved **8**, not the last edit, and Wasm recalculates the total of **12 s**.
-3. In terminal B, start the following server. Open `http://127.0.0.1:8766/browser/` in a new tab in the same browser. On a previously unused origin, **Restore inputs** reports `No saved inputs.` The original tab on 8765 can still restore its inputs.
+1. Click **Forget saved inputs**, **Calculate**, then **Restore inputs**. You still see `No saved inputs.`
+2. Click **Save inputs**, change Build to **1** and reload. Select Budget **12**, then click **Restore inputs**. Build returns to **8** and you get **12 s**, **Within budget**. Only `[8,4]` was saved. The current budget decides the verdict.
+3. Run this in terminal B. Open [port 8766](http://127.0.0.1:8766/browser/) in another tab of the same browser. On a fresh origin **Restore inputs** reports `No saved inputs.` The tab on 8765 can still restore the values.
 
 ```sh
 python3 -m http.server 8766 --bind 127.0.0.1 --directory infra/assets/wasm
@@ -90,9 +100,8 @@ No file is written to the server. Host JS writes the string `[8,4]` under the br
 
 ## What you learned
 
-- Wasm returns the total; the host owns the budget rule, UI, and storage. Synchronous Web Storage is enough for two input values. For a larger local history of CI runs, consider asynchronous IndexedDB.
-- A `.wasm` suffix says nothing about the required host contract. For example, an ordinary Go `GOOS=js GOARCH=wasm` program uses `wasm_exec.js` from the same Go release. Typically it needs `go.importObject` and starts via `go.run(instance)`, not an empty import object and an exported `sumSeconds`.
-- [Part 3: WASI](wasi_en.md) switches from a browser to a command runtime with an explicitly granted directory. Using WASI does not, by itself, provide browser storage.
+- Wasm returns the sum. JS handles the verdict and storage. Changing the budget requires no Wasm rebuild.
+- In [Part 3](wasi_en.md), save to a file and discover why the same command can sometimes read it and sometimes fail.
 
 ## Troubleshooting
 
@@ -116,4 +125,3 @@ make -C infra/assets/wasm/core clean
 
 - [W3C: WebAssembly Web API](https://www.w3.org/TR/wasm-web-api-2/)
 - [WHATWG: Web Storage](https://html.spec.whatwg.org/multipage/webstorage.html)
-- [Go Wiki: WebAssembly](https://go.dev/wiki/WebAssembly)

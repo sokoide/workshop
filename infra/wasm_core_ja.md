@@ -8,41 +8,55 @@
 
 ## ゴール
 
-CI の Build が 3 秒、Test が 4 秒。この足し算を Wasm に任せ、Node.js で 7 秒と表示する。次の実習では**同じバイナリ**をブラウザーに渡す。7 秒はステージが直列で、待ち時間がない場合の経過時間。たとえば同時に開始した並列ステージなら経過時間は 4 秒で、7 秒とはならない。
-
-WebAssembly と Wasm は同じもの。WAT はモジュールを人が読める形で書くテキスト形式で、`.wasm` はそのバイナリ形式。WASI は別の層で、今回の足し算には不要だ。
-
-```mermaid
-flowchart LR
-    A["duration.wat"] -->|wat2wasm| B["duration.wasm"]
-    B -->|エンジンが検証・コンパイル| C["Module"]
-    C -->|インスタンス化| D["Instance"]
-    E["Node.js ホスト"] -->|"exports.sumSeconds(3, 4)"| D
-    D -->|"7"| E
-```
+CI の Build が 3 秒、Test が 4 秒。待ち時間なしで順に走れば 7 秒、同時に始めれば 4 秒です。今回は**直列の合計**を WebAssembly（Wasm）で計算します。最後に、同じ計算を 2 ジョブで共有すると合計が混ざるか試しましょう。
 
 ## 前提条件
 
-- ターミナルを 1 つ開く。最初のコマンドだけリポジトリのルートから、以降は同じシェルの `infra/assets/wasm/core` から実行する。
-- Node.js 22 以降と付属の npm、GNU Make 3.81 以降。WABT の `wat2wasm` と `wasm2wat` がなければ、実習用に 1.0.39 をローカル導入する。初回ダウンロード時のみネットワークが必要。管理者権限、クラウド料金、前提となる実習はない。
+Node.js 22 以上と npm、GNU Make 3.81 以上を使います。リポジトリのルートで始め、以降は同じ端末で進めます。`make tools` は変換ツール WABT 1.0.39 を `build/tools` に入れます（初回はネット接続が必要）。`wat2wasm` と `wasm2wat` があれば省略できます。
 
 ## 手順
 
-### STEP 1: WAT をバイナリにし、足し算を追う
+### STEP 1: まず 7 秒を出す
 
 ```sh
 cd infra/assets/wasm/core
-make tools                 # WABT が PATH にあれば省略可
+make tools
 make build
-od -An -tx1 -N8 build/duration.wasm
-# 出力: 00 61 73 6d 01 00 00 00
-make -s inspect
-# 出力例（抜粋）: local.get 0、local.get 1、i32.add、(export "sumSeconds" (func 0))
+node sum.mjs 3 4
+# Output: 7
+node sum.mjs 6 4
+# Output: 10
 ```
 
-最初の 4 バイトが Wasm のマジックナンバー、次の 4 バイトがこのバイナリ形式のバージョン 1。これは WASI のバージョンではない。`inspect` は逆変換の `wasm2wat` を使う。引数名やコメントが消えても命令の意味は変わらない。
+`make build` は人が書くテキスト [duration.wat](assets/wasm/core/duration.wat) を `wat2wasm` でバイナリ `build/duration.wasm` に変換します。関数の全体を見てみましょう。
 
-[duration.wat（全コード）](assets/wasm/core/duration.wat) の引数も戻り値も 32 ビット整数。たとえば `sumSeconds(3, 4)` の命令を、右端が一番上のスタックとして読む。
+```wat
+(module
+  (func (export "sumSeconds") (param $buildSeconds i32) (param $testSeconds i32) (result i32)
+    local.get $buildSeconds
+    local.get $testSeconds
+    i32.add))
+```
+
+`param` は引数、`result` は戻り値、`i32` は 32 ビット整数です。`export` で公開した名前を、呼び出し側（ホスト）の [sum.mjs](assets/wasm/core/sum.mjs) で探してください。
+
+```js
+const bytes = await readFile("build/duration.wasm");
+const { instance } = await WebAssembly.instantiate(bytes, {});
+console.log(instance.exports.sumSeconds(...args));
+```
+
+`args` はコマンドの数字を変換した配列 `[3, 4]`。`readFile` でバイト列を読み、`instantiate` で実行できる実体（Instance）を作ります。外部に要求する機能（import）がないので第 2 引数は `{}`。`...args` で 2 引数に展開して呼び出します。
+
+### STEP 2: 3 命令を追い、足し算の限界を試す
+
+```sh
+od -An -tx1 -N8 build/duration.wasm
+# Output: 00 61 73 6d 01 00 00 00
+make -s inspect
+```
+
+先頭 4 バイトが Wasm の目印、次が形式のバージョン 1 です。`inspect` は `wasm2wat` で逆変換します。引数名は番号に変わっても、値を積む順は同じです。`sumSeconds(3, 4)` の途中の値を置く場所をスタックと呼びます。右端から出し入れします。
 
 | 命令          | 実行後のオペランドスタック | 理由                                     |
 | ------------- | -------------------------- | ---------------------------------------- |
@@ -51,14 +65,72 @@ make -s inspect
 | `local.get 1` | `[3, 4]`                   | 第 2 引数を積む                          |
 | `i32.add`     | `[7]`                      | 2 値を取り出し、和を積む                 |
 
+関数の終わりに残った 7 が JS に戻ります。次の 2 問ではどちらが負になるでしょうか。
+
+```sh
+node sum.mjs 255 1
+node sum.mjs 2147483647 1
+```
+
 ### ✅ チェックポイント
 
-- [ ] バイナリの先頭と逆変換した命令を確認した。
-- [ ] JS で計算すると 2147483648 になる `2147483647 + 1` は、この export ではどう見えるか？　ヒント：`i32.add` は下位 32 ビットを残し、JS に返る `i32` は符号付き整数として見える（−2147483648）。
+- [ ] 256 と −2147483648 が出ましたか？ `i32.add` は下位 32 ビットを残します。後者の `0x80000000` を JS は符号付き整数として受け取ります。
 
-### STEP 2: 同じ加算を x86-64・68000・6502 と比べる
+### STEP 3: A、B、A の順に記録する
 
-命令数を競うのではなく、**入力・結果・繰り上がりがどこにあるか**を追う。STEP 1 の WAT は引数をローカルから取り出して、型付きのオペランドスタックに積む。以下の 3 つも 3 + 4 を計算するが、レジスタの使い方が異なる。説明用の抜粋で、関数の呼び出しや戻り、出力は含まない。
+今度は [pipeline.wat](assets/wasm/core/pipeline.wat) が合計と件数を記憶します。[observe.mjs](assets/wasm/core/observe.mjs) の最後の A は 7 と 9 のどちらになるでしょうか。
+
+```js
+import { openJob } from "./pipeline.mjs";
+
+const a = await openJob((n) => console.log("A:", n));
+const b = await openJob((n) => console.log("B:", n));
+a.addStageSeconds(3);
+b.addStageSeconds(2);
+a.addStageSeconds(4);
+console.log("A average:", a.averageStageSeconds());
+```
+
+```sh
+node observe.mjs
+# Output:
+# A: 3
+# B: 2
+# A: 7
+# A average: 3
+```
+
+[pipeline.mjs](assets/wasm/core/pipeline.mjs) は `compile(bytes)` でコード（Module）を一度だけ作り、`openJob` ごとに `instantiate` します。各 Instance の `$elapsed` と `$count` は 0 から始まるので、A は 3 + 4。`i32.div_u` は符号なし整数の割り算で、7 ÷ 2 の商は 3 です。
+
+JS → Wasm は export の `addStageSeconds`、Wasm → JS は import の `host.onElapsed`。Wasm が合計を渡し、JS のコールバックがジョブ名を付けて表示します。
+
+**試してみよう**　`observe.mjs` の `b.addStageSeconds(2)` を `a.addStageSeconds(2)` に変えて `node observe.mjs` を再実行します。A の通知は 3、5、9。平均が変わらない理由は 9 ÷ 3 も 3 だからです。次のテスト前に `b` に戻します。
+
+### STEP 4: 壊れたのはいつ？
+
+```sh
+make -s test
+# 出力例（最終行）: bad-stack.wat: rejected (type mismatch)
+cat build/bad-stack.log
+# 出力例（抜粋）: type mismatch in i32.add
+```
+
+[テスト](assets/wasm/core/test.mjs) と Makefile が次の 3 種類のエラーを確認します。エラー名が表示され、`make` が正常終了すれば成功です。
+
+| 段階           | この実習での例                                                                        | 観察される結果                                                                                               |
+| -------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| 検証           | [bad-stack.wat](assets/wasm/core/bad-stack.wat) で `i32` と `f32` を `i32.add` に渡す | WABT が型不一致を報告。実行まで進まない                                                                      |
+| インスタンス化 | 有効な pipeline の import に `{ host: {} }` を渡す                                    | 必要な関数がなく、JS は `LinkError` を返す                                                                   |
+| 実行           | 有効な関数で合計秒数を計測済みステージ数で整数除算する                                | ジョブ A の平均は整数で 3 秒。計測結果がまだないジョブでは 0 除算でトラップし、JS では `RuntimeError` になる |
+
+### ✅ チェックポイント
+
+- [ ] 型が正しいコードでも、データに応じて実行中にトラップする理由を説明できる。
+- [ ] 計測結果がない場合の扱いを変えるなら？　たとえばホストで「計測データなし」を表示して関数を呼ばない。検証器は業務ルールまでは検査しない。
+
+### 発展: 同じ加算を CPU で読む
+
+ここからは読み物です。Wasm のスタックは値の流れを表し、実行時の置き場所はエンジンが決めます。次の抜粋では 7 がどのレジスタに残るか追ってください。
 
 **x86-64（GNU as の Intel 構文、宛先が先）**: `EAX` と `ECX` は 32 ビット。この例では `EAX` に結果の 7 が残る。
 
@@ -98,79 +170,13 @@ lda #$00
 adc #$00
 ```
 
-これで `A:X = $01:$00`、つまり 256。32 ビットなら下位から 4 バイトについて同じ加算を繰り返し、結果を RAM などに置く。`i32.add` は同じ幅の加算を 1 命令で表し、CPU のような算術フラグを Wasm の命令からは直接読めない。
-
-WAT のオペランドスタックは**検証・実行モデル**。命令ごとに RAM を触ることを意味せず、エンジンは値をネイティブのレジスタに置ける。6502 の `JSR` が戻り番地を置くハードウェアスタックとは用途が違い、上の `ADC` はそのスタックを使わない。これらのアセンブリの入力・出力レジスタは説明のための選択。実際の関数では、呼び出し側と ABI（引数・戻り値や保存すべきレジスタの約束）を合わせる。Wasm 版はここでは `sumSeconds(i32, i32) -> i32` を export して JS との境界を定義している。
-
-Wasm 側の 32 ビットの結果は、その場で確かめられる。
-
-```sh
-node --input-type=module -e '
-  import { readFileSync } from "node:fs";
-  const { instance } = await WebAssembly.instantiate(readFileSync("build/duration.wasm"), {});
-  console.log(instance.exports.sumSeconds(255, 1));
-'
-# 出力: 256
-```
-
-命令の詳細は [Intel: ADD](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)、[Motorola: MOVEQ / ADD](https://www.nxp.com/docs/en/reference-manual/M68000PRM.pdf)、[MOS Technology: ADC / CLC / CLD](https://www.bitsavers.org/components/mosTechnology/6500-50A_MCS6500pgmManJan76.pdf) を参照。説明用の命令列は、別途テスト用のコードに組み込んで x86-64 は Rosetta、68000 は QEMU、6502 は sim65 で確認した。実習の `make test` にこれらの環境は不要。ARM64 の Mac が命令を直接実行するわけではない。
-
-### ✅ チェックポイント
-
-- [ ] `ADC #$04` の直前の `C` が 1 だったら 3 + 4 はどうなる？　ヒント：`ADC` は 3 + 4 + 1 を計算する。
-- [ ] 2 バイトの例で `TAX` の直後に `CLC` を入れると何が壊れるか？　下位バイトは 0 のままで、上位バイトに届くべき 1 を消すため、結果は 256 でなく 0 になる。
-
-### STEP 3: 同じ Module から 2 つの CI ジョブの計測結果を記録する
-
-```sh
-node observe.mjs
-# 出力:
-# imports: none; exports: sumSeconds
-# Build 3s + Test 4s = 7s
-# host.onElapsed absent: LinkError
-# host observed: job A=3,7 job B=2
-# 7 / 2 = 3 (whole seconds); no samples (0 / 0): RuntimeError
-```
-
-[ホスト側の全コード](assets/wasm/core/observe.mjs) で `WebAssembly.compile(bytes)` が返すのは、再利用できる **Module**。それをインスタンス化すると、ホストから呼べる **export** が `instance.exports` に現れる。最初の `sumSeconds` は import を必要とせず、計測結果も保持しない。
-
-対照実験の [pipeline.wat（全コード）](assets/wasm/core/pipeline.wat) は合計秒数と計測したステージ数を可変グローバルに保持する。ステージの計測結果が追加されるたびに、ホストから受け取った **import** `host.onElapsed` に合計秒数を渡す。ホストは 1 つの Module から 2 つの **Instance** を作り、ジョブごとの通知を別々の配列に記録する。ジョブ A が 7 秒になっても、ジョブ B は 0 秒から始まる。インスタンス内部で定義したグローバルが別々だからだ。ホストから状態を明示的に渡して共有する設計とは異なる。
-
-### ✅ チェックポイント
-
-- [ ] ジョブ A が `3,7`、ジョブ B が `2` と通知し、ジョブ間で合計が混ざらなかった。
-- [ ] `host.onElapsed` の実装はどちら側にあるか？　宣言は WAT、実装は JS。Wasm が勝手に端末へ表示したわけではない。
-
-### STEP 4: 型エラーと実行時トラップを区別する
-
-```sh
-make -s test
-# 出力例（最終行）: bad-stack.wat: rejected (type mismatch)
-cat build/bad-stack.log
-# 出力例（抜粋）: type mismatch in i32.add
-```
-
-どの段階で失敗するかを比べる。テストは次の 3 ケースが区別できないと失敗する。
-
-| 段階           | この実習での例                                                                        | 観察される結果                                                                                               |
-| -------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| 検証           | [bad-stack.wat](assets/wasm/core/bad-stack.wat) で `i32` と `f32` を `i32.add` に渡す | WABT が型不一致を報告。実行まで進まない                                                                      |
-| インスタンス化 | 有効な pipeline の import に `{ host: {} }` を渡す                                    | 必要な関数がなく、JS は `LinkError` を返す                                                                   |
-| 実行           | 有効な関数で合計秒数を計測済みステージ数で整数除算する                                | ジョブ A の平均は整数で 3 秒。計測結果がまだないジョブでは 0 除算でトラップし、JS では `RuntimeError` になる |
-
-### ✅ チェックポイント
-
-- [ ] 型が正しいコードでも、データに応じて実行中にトラップする理由を説明できる。
-- [ ] 計測結果がない場合の扱いを変えるなら？　たとえばホストで「計測データなし」を表示して関数を呼ばない。検証器は業務ルールまでは検査しない。
+`A:X = $01:$00` で 256 です。`TAX` の後に `CLC` を挟むと上位に渡す 1 が消え、結果は 0。Wasm の `i32.add` はキャリーフラグを公開しません。実際にレジスタを使うなら [8086 実習](../software/8086_ja.md) へ。
 
 ## 学んだこと
 
-- レジスタ主体の命令と違い、Wasm ではオペランドスタックで値の流れを表す。8 ビット加算では、より大きな結果を表すためにキャリーを次のバイトへ渡す。
-- WAT と Wasm バイナリは同じ命令を表せる。バイナリを検証しても、すべての入力で正常終了する保証はない。
-- Module は再利用でき、内部で定義した可変状態は Instance ごとに分かれる。
-- export はホストから呼び出す入口。import はモジュールが外部に要求する機能。
-- 今回は整数だけをローカルやグローバルに持つため、[線形メモリ](glossary_ja.md#wasm-linear-memory)は使っていない。文字列を渡す設計なら、たとえばホストが Wasm の export したメモリに UTF-8 のバイト列を書き、Wasm の関数に先頭位置（バイト単位のオフセット）とバイト数を渡す。ホストと Wasm で文字コードとバイト範囲の約束が必要になる。
-- 次は [ブラウザーで同じ Wasm を動かす](wasm_browser_ja.md)。続ける場合は `build/duration.wasm` を残す。再開時はこのディレクトリで `make -s test` が成功すればよい。
+- `local.get` が値を積み、`i32.add` が 2 つ取り出して和を積みます。今回は整数だけなので [線形メモリ](glossary_ja.md#wasm-linear-memory) は使いません。
+- Module はコード、Instance は実行時の状態を持ちます。JS が export を呼び、Wasm は import で渡された関数を呼び返します。
+- 次は `build/duration.wasm` を残したまま、[ブラウザーで同じ Wasm を動かします](wasm_browser_ja.md)。新しい端末をリポジトリのルートで開いてください。
 
 ## トラブルシューティング
 
@@ -194,3 +200,4 @@ make clean
 - [WebAssembly Core Specification](https://webassembly.github.io/spec/core/)
 - [W3C: WebAssembly JavaScript Interface](https://www.w3.org/TR/wasm-js-api-2/)
 - [WebAssembly Binary Toolkit (WABT)](https://github.com/WebAssembly/wabt)
+- [Intel: ADD](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)、[Motorola: MOVEQ / ADD](https://www.nxp.com/docs/en/reference-manual/M68000PRM.pdf)、[MOS Technology: ADC / CLC / CLD](https://www.bitsavers.org/components/mosTechnology/6500-50A_MCS6500pgmManJan76.pdf)

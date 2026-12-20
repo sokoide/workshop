@@ -8,7 +8,7 @@
 
 ## Goal
 
-Build takes 3 seconds and Test takes 4, so those sequential CI stages take 7 seconds together. If the stages run in parallel, their sum is not the wall-clock duration. Can a WASI command recover the total after it exits? Save it once, then run **the same module** twice, changing only whether the host hands it a directory at startup.
+Save the total for two sequential CI stages, Build (3 seconds) and Test (4 seconds). Why can `cat` read the file when the program that wrote it cannot? Change one launch option to find out.
 
 ```mermaid
 flowchart LR
@@ -25,40 +25,56 @@ flowchart LR
 
 ## Steps
 
-### STEP 1: Build for the interface, not for your OS
+### STEP 1: Get seven seconds from standard input
 
 ```sh
 cd infra/assets/wasm/wasi
 make
 printf '3 4\n' | node host.mjs sum
-# Expected output: 7 (Node may also print an ExperimentalWarning on stderr)
+# Output: 7
+printf '0 4\n' | node host.mjs sum
+# Output: 4
 ```
 
-`make` runs `GOOS=wasip1 GOARCH=wasm go build -trimpath -o build/duration.wasm .`. The [guest](assets/wasm/wasi/main.go) reads the Build and Test durations from stdin as two whole numbers of seconds and writes their sum to stdout. The [host](assets/wasm/wasi/host.mjs) supplies the guest's imports under `wasi_snapshot_preview1`, starts the command, and returns its exit code to your shell. No directory is needed to use these streams.
+`make` builds [main.go](assets/wasm/wasi/main.go) for WASI Preview 1 with `GOOS=wasip1 GOARCH=wasm`. This `duration.wasm` shares a filename with Part 1 but contains a separate Go command.
+
+1. `printf` sends two integers to standard input. Each is 0–65535 seconds, with a 128-byte limit for the entire input.
+2. Node’s [host.mjs](assets/wasm/wasi/host.mjs) supplies I/O functions via `wasi.getImportObject()` and runs the guest with `wasi.start(instance)`.
+3. Go’s `readTotal` adds the numbers. `sum` prints the result on stdout. Node may print an `ExperimentalWarning` on stderr.
 
 ### ✅ Checkpoint
 
-- [ ] Predict the result for inputs `0 4` before trying them. Does the module need rebuilding? (No: input is passed at run time.)
+- [ ] Changing the input worked without a rebuild or directory access. Will `save` work too?
 
-### STEP 2: Save the total to a directory the host grants
+### STEP 2: Find out why the write fails
 
 ```sh
 mkdir -p build/timings
+printf '3 4\n' | node host.mjs save || printf 'exit=%s\n' "$?"
+# Output: cannot save /timings/last.txt: ... exit=1
 printf '3 4\n' | node host.mjs --timings save
-# Expected output: 7
+# Output: 7
 cat build/timings/last.txt
-# Expected output: 7
+# Output: 7
 ```
 
-`--timings` is an option of **this host script**, not a Node or WASI flag. It gives the guest a handle for a directory (a _preopen_): the guest calls it `/timings`, while the host maps it to `build/timings` in the current directory. The command writes only `last.txt` there; repeating `save` replaces that practice file. Grant only a dedicated directory, not your checkout or home.
+The directory exists in both runs. Our host script grants the guest a directory at startup only when you pass `--timings`. This is a **preopen**.
+
+```js
+preopens: withTimings ? { "/timings": resolve("build/timings") } : {},
+```
+
+Go calls `os.WriteFile` on `/timings/last.txt`. On the host that is `build/timings/last.txt`. Every `save` overwrites this file. Use a dedicated practice directory.
 
 ### ✅ Checkpoint
 
-- [ ] Locate the file after Node has exited. The saved number is on the host filesystem, not inside `duration.wasm` or the instance's linear memory.
+- [ ] Next, use `sum` to get 10 seconds. Will `load` return 7 or 10?
 
 ### STEP 3: Restart twice with and without the directory
 
 ```sh
+printf '6 4\n' | node host.mjs sum
+# Output: 10
 node host.mjs load || printf 'exit=%s\n' "$?"
 # Expected output: cannot load /timings/last.txt: ... then exit=1
 node host.mjs --timings load
@@ -75,10 +91,9 @@ Each `node` invocation starts a fresh instance. The first `load` fails **althoug
 
 ## What you learned
 
-- **Portable interface, not an OS image.** A system VM boots a guest OS; a typical Linux container shares a Linux kernel. Here an engine executes Wasm and a host implements the requested imports. A Linux binary or arbitrary Linux system call won't automatically work. See [Container runtimes](container_runtime_en.md).
-- **Match the ABI** (the agreement on how the binary calls its host). Go's `wasip1` produces a core module using WASI 0.1/Preview 1. WASI 0.2 describes interfaces with WIT and uses the Component Model. A file named `.wasm` alone doesn't tell you which one it is. This lab is not a component.
-- **The host supplies persistence.** A preopen maps an actual directory here. In a browser, WASI alone provides neither the DOM nor `localStorage`. A web app needs host code to load/save data, for example a JavaScript bridge to IndexedDB. A WASI adapter backed only by memory would lose its files at reload. Compare [the browser host](wasm_browser_en.md).
-- **Scope of this experiment:** This is normal use of a trusted guest. The Node documentation explicitly says not to rely on `node:wasi` to isolate untrusted code.
+- `sum` only prints. `save` also writes. The last saved 7 lives in a host file, so a new instance with the same mapping can read it.
+- The [browser lab](wasm_browser_en.md) saved two inputs per origin. This command saves one total in a file. The host supplies storage in both cases.
+- Go’s `wasip1` expects WASI Preview 1 functions. Run only trusted modules here. `node:wasi` cannot safely isolate untrusted code.
 
 ## Troubleshooting
 
