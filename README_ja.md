@@ -59,6 +59,10 @@ BBS の WS3〜WS7 は [開始状態生成ツール](tools/prepare_bbs.py) で別
   - HTTP/1.1 から最新の HTTP/3 (QUIC) まで、接続再利用と 0-RTT の仕組みを比較。任意の深掘り: [TCP/IP スタック実習](./infra/tcpip_stack_ja.md)（TCP ハンドシェイクと接続ライフサイクル）
 - [Kubernetes 実習：コンテナオーケストレーションの基礎から実践まで](./infra/kubernetes_basics_ja.md) — **中級**
   - Pod, Deployment, Service, ConfigMap, Helm 等、K8s の基本リソースとエコシステムを網羅的に学習。修了後は [Kubernetes 運用・セキュリティ実習](./infra/kubernetes_operations_ja.md) へ
+- [組み込み KV 実習：LSM-tree と Copy-on-Write B+ tree](./infra/embedded_kv_ja.md) — **中級**
+  - Go で Pebble と bbolt に同じ操作を流し、バッチ書き込み、検索、削除と整理の前後のディスク使用量を比べる。
+- [mmap 実習：大きなファイルの索引検索と書き戻し](./infra/mmap_ja.md) — **中級**
+  - 索引を RAM に置き、mmap と pread で検索。読み取り専用・私有・共有を使い分け、書き戻しとメモリ回収を区別する。
 - [オブジェクトストレージ実習：MinIO で学ぶ S3 互換 API](./infra/minio_ja.md) — **中級**
   - MinIO 構築 + AWS CLI/SDK でバケット操作・署名付き URL 生成
 - [シークレット管理実習：HashiCorp Vault による安全な API キー管理](./infra/secret_management_ja.md) — **中級**

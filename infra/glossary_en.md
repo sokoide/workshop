@@ -302,6 +302,30 @@ A storage model that manages data as objects (data + metadata + unique ID) inste
 
 A container for objects in object storage. Each object is addressed by its bucket name and key (e.g., `my-bucket/photos/1.png`).
 
+### <a name="lsm-tree"></a>LSM-tree (Log-Structured Merge-Tree)
+
+An organization that receives updates in memory and flushes them into sorted immutable files. Reads may consult several tables, and compaction merges tables and removes obsolete versions.
+
+### <a name="cow-bplus-tree"></a>Copy-on-Write B+ tree
+
+An organization that writes changed tree pages to new locations instead of overwriting them, then publishes a consistent root. Older pages can remain readable and become reusable when no longer needed.
+
+### <a name="storage-amplification"></a>Read, write, and space amplification
+
+Extra work per logical read, bytes physically written relative to logical writes, and stored bytes relative to live logical data. These are distinct metrics; elapsed time or file length alone cannot reveal all three.
+
+### <a name="mmap"></a>mmap (file mapping)
+
+An OS API that associates a range of a file with a process's virtual addresses. Mapping length is not necessarily the amount of physical memory in use at that moment.
+
+### <a name="file-page-cache"></a>File page cache
+
+File contents the OS keeps in RAM in page-sized units. Ordinary reads and file mappings can share it. A clean page matches the file, so the OS can reclaim it and read it again later.
+
+### <a name="dirty-page-writeback"></a>Dirty pages and writeback
+
+A changed page that does not yet match the backing file is dirty. The OS writes its changes back to the file. Visibility to another process is not the same as completion of writeback.
+
 ---
 
 ## <a name="load-balancer"></a>Load Balancer Terms

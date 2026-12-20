@@ -69,6 +69,10 @@ within its level. For application design, start with WS8 in the Software Archite
   - Comparison of connection reuse and 0-RTT mechanisms from HTTP/1.1 to the latest HTTP/3 (QUIC). Optional background deep dive: the [TCP/IP stack workshop](./infra/tcpip_stack_en.md) (TCP handshakes and connection lifecycle).
 - [Kubernetes Workshop: From Basics to Practical Container Orchestration](./infra/kubernetes_basics_en.md) — **Intermediate**
   - Comprehensive guide covering Pod, Deployment, Service, ConfigMap, Helm, and more. Continue with the [Kubernetes Operations workshop](./infra/kubernetes_operations_en.md) afterwards.
+- [Embedded KV Workshop: LSM-tree vs. Copy-on-Write B+ Tree](./infra/embedded_kv_en.md) — **Intermediate**
+  - Run identical Go workloads on Pebble and bbolt. Compare synchronous batches, point and range reads, free pages, and disk space before and after compaction.
+- [mmap Workshop: Search a Large File and Observe Writeback](./infra/mmap_en.md) — **Intermediate**
+  - Keep a small index in RAM, compare mmap with pread, and test what read-only, private, and shared mappings do.
 - [Object Storage Workshop: Learning S3-Compatible API with MinIO](./infra/minio_en.md) — **Intermediate**
   - MinIO construction + bucket operations and signed URL generation using AWS CLI/SDK.
 - [Secret Management Workshop: Secure API Key Management with HashiCorp Vault](./infra/secret_management_en.md) — **Intermediate**
