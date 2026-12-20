@@ -61,6 +61,10 @@ within its level. For application design, start with WS8 in the Software Archite
   - Build authoritative servers and forwarding using two VMs to experience the zone delegation mechanism. Recommended: [TCP/IP Stack Part 2](./infra/tcpip_stack_udp_en.md) to see how DNS queries travel as UDP datagrams.
 - [Load Balancer Workshop: Building a Virtual LB with iptables and IPVS](./infra/load_balancer_en.md) — **Intermediate**
   - Learn load balancing algorithms, NAT/DSR modes, and health checks using iptables and IPVS. Optional background deep dive: the [TCP/IP stack workshop](./infra/tcpip_stack_en.md) (NAT/DNAT fundamentals).
+- WebAssembly Workshop (3 parts): a CI timing tool across different hosts — **Intermediate**
+  1. [Wasm Core: From WAT to a Module](./infra/wasm_core_en.md) — trace the same addition in WAT, x86-64, 68000, and 6502.
+  2. [Wasm in the Browser](./infra/wasm_browser_en.md) — serve the module over HTTP to compare sequential build and test times against a budget; save inputs in the browser.
+  3. [WASI Outside the Browser](./infra/wasi_en.md) — save timing results from a command-line module and compare file access with and without a preopened directory.
 - [HTTP Persistent Connection Workshop: Keep-Alive, WebSocket, HTTP/2, gRPC, HTTP/3](./infra/http_persistent_en.md) — **Intermediate**
   - Comparison of connection reuse and 0-RTT mechanisms from HTTP/1.1 to the latest HTTP/3 (QUIC). Optional background deep dive: the [TCP/IP stack workshop](./infra/tcpip_stack_en.md) (TCP handshakes and connection lifecycle).
 - [Kubernetes Workshop: From Basics to Practical Container Orchestration](./infra/kubernetes_basics_en.md) — **Intermediate**

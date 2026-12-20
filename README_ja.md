@@ -51,6 +51,10 @@ BBS の WS3〜WS7 は [開始状態生成ツール](tools/prepare_bbs.py) で別
   - 権威サーバーとフォワーディングを 2 台の VM で構築し、ゾーン委譲の仕組みを体験。推奨: DNS クエリが UDP データグラムとして流れる様子は [TCP/IP スタック パート 2](./infra/tcpip_stack_udp_ja.md)
 - [Load Balancer 実習：iptables と IPVS で作る仮想ロードバランサ](./infra/load_balancer_ja.md) — **中級**
   - iptables/IPVS を用いたロードバランシングアルゴリズム、NAT/DSR モード、ヘルスチェックを学習。任意の深掘り: [TCP/IP スタック実習](./infra/tcpip_stack_ja.md)（NAT/DNAT の基礎）
+- WebAssembly 実習（全 3 パート）：CI の所要時間を異なるホストで集計する — **中級**
+  1. [Wasm の基礎：WAT からモジュールへ](./infra/wasm_core_ja.md) — 同じ足し算を WAT・x86-64・68000・6502 で比較
+  2. [ブラウザで動く Wasm](./infra/wasm_browser_ja.md) — ビルドとテストの所要時間を目標と比較し、入力値をブラウザに保存
+  3. [ブラウザの外で動く WASI](./infra/wasi_ja.md) — CLI で計測結果を保存し、ディレクトリの許可あり・なしでファイルアクセスを比較
 - [HTTP 永続接続実習：Keep-Alive, WebSocket, HTTP/2, gRPC, HTTP/3](./infra/http_persistent_ja.md) — **中級**
   - HTTP/1.1 から最新の HTTP/3 (QUIC) まで、接続再利用と 0-RTT の仕組みを比較。任意の深掘り: [TCP/IP スタック実習](./infra/tcpip_stack_ja.md)（TCP ハンドシェイクと接続ライフサイクル）
 - [Kubernetes 実習：コンテナオーケストレーションの基礎から実践まで](./infra/kubernetes_basics_ja.md) — **中級**

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CI timing dashboard · Wasm host lab</title>
+<main>
+  <h1>CI timing dashboard</h1>
+  <p>Enter whole-second durations for the sequential Build and Test steps.</p>
+  <p id="module" role="status">Loading duration.wasm…</p>
+  <form id="timing" autocomplete="off">
+    <fieldset id="controls" disabled>
+      <legend>Step durations (0–99 seconds each)</legend>
+      <label>Build (s) <input id="build" type="number" min="0" max="99" step="1" value="3" required></label>
+      <label>Test (s) <input id="test" type="number" min="0" max="99" step="1" value="4" required></label>
+      <button type="submit">Calculate</button>
+      <button id="save" type="button">Save inputs</button>
+      <button id="restore" type="button">Restore inputs</button>
+      <button id="forget" type="button">Forget saved inputs</button>
+    </fieldset>
+    <p>Total: <output id="total" for="build test">—</output></p>
+    <p>Budget (<span id="limit">—</span>): <output id="budget" for="build test">—</output></p>
+    <p id="notice" role="status"></p>
+  </form>
+</main>
+<script type="module" src="./host.js"></script>
+</html>

@@ -484,3 +484,35 @@ A type that defines a set of methods. The principle is "Accept interfaces, retur
 ### CGO
 
 A mechanism for calling C code from Go.
+
+---
+
+## <a name="wasm-terms"></a>WebAssembly and Runtime Terms
+
+### <a name="wasm"></a>WebAssembly (Wasm)
+
+A portable instruction format and execution model. A `.wasm` module is normally encoded as a binary; the host determines which external interfaces are available. Core WebAssembly defines neither a DOM nor a filesystem.
+
+### <a name="wat"></a>WebAssembly Text Format (WAT)
+
+A human-readable notation for the same module structure, usually stored as `.wat`. A tool such as `wat2wasm` assembles it into the binary format.
+
+### <a name="wasm-imports-exports"></a>Wasm imports and exports
+
+Imports declare what an instance needs from the host (or other modules); exports expose selected functions, memories, or other entities. A compiled module can be instantiated more than once, with different host bindings.
+
+### <a name="wasm-linear-memory"></a>Wasm linear memory
+
+A contiguous, byte-addressed memory region as seen by the program. A pointer into it is a byte offset, not a native host pointer. Sharing strings or records across the host boundary requires agreeing on an encoding and a layout.
+
+### <a name="wasi"></a>WebAssembly System Interface (WASI)
+
+A family of interfaces for services such as input/output, clocks, and files in hosts that implement them. WASI Preview 1 and WASI 0.2 use different interfaces; neither is the browser DOM.
+
+### <a name="wasi-preopen"></a>Preopened directory
+
+A filesystem capability supplied by a WASI host when starting the guest. The host can grant access to a particular directory under a guest-visible name without mapping the host's entire filesystem.
+
+### <a name="web-origin"></a>Web origin
+
+For usual HTTP(S) pages, the combination of scheme, host, and port. Browser storage for this workshop is separated by origin: `http://127.0.0.1:8000` and `http://127.0.0.1:8001` do not share it.
