@@ -93,6 +93,32 @@ static void show_residency(void *mapping, size_t length, size_t pages,
     free(vec);
 }
 
+static void observe_reads(void *mapping, size_t length, size_t page, size_t offset)
+{
+    volatile const char *bytes = mapping;
+    size_t pages = length / page;
+    show_residency(mapping, length, pages, "before touching");
+    verify(bytes[0], '\0');
+    verify(bytes[offset], 'A');
+    verify(bytes[length - page], '\0');
+    show_residency(mapping, length, pages, "after touching 3 distant pages");
+    puts("Initialization and read-ahead can affect both observations.");
+}
+
+static void sync_page(int fd, char *address, size_t page, bool sync_fd)
+{
+    puts("pread can see the shared update through the OS cache; this is not a disk check.");
+    // address is page-aligned; only the changed page is synchronized.
+    if (msync(address, page, MS_SYNC) == -1)
+        fail("msync(MS_SYNC)");
+    puts("msync(MS_SYNC) succeeded");
+    if (sync_fd) {
+        if (fsync(fd) == -1)
+            fail("fsync");
+        puts("fsync succeeded");
+    }
+}
+
 int main(int argc, char **argv)
 {
     const bool read_only = argc >= 2 && strcmp(argv[1], "read") == 0;
@@ -119,7 +145,6 @@ int main(int argc, char **argv)
     }
     const size_t length = pages * page;
     const size_t offset = page * (pages / 2);
-    const size_t touched[] = {0, offset, length - page};
 
     int fd = mkstemp(path);
     if (fd == -1)
@@ -153,11 +178,7 @@ int main(int argc, char **argv)
     // The volatile accesses ensure the compiler emits the loads and stores.
     volatile char *bytes = mapping;
     if (read_only) {
-        show_residency(mapping, length, pages, "before touching");
-        for (size_t i = 0; i < sizeof(touched) / sizeof(*touched); ++i)
-            verify(bytes[touched[i]], touched[i] == offset ? 'A' : '\0');
-        show_residency(mapping, length, pages, "after touching 3 distant pages");
-        puts("Initialization and read-ahead can affect both observations.");
+        observe_reads(mapping, length, page, offset);
     } else {
         verify(bytes[offset], 'A');
         bytes[offset] = 'B';
@@ -169,16 +190,9 @@ int main(int argc, char **argv)
         verify(file, shared_write ? 'B' : 'A');
 
         if (shared_write) {
-            puts("pread can see the shared update through the OS cache; this is not a disk check.");
-            // offset is a page boundary; only the changed page is synchronized.
-            if (msync((char *)mapping + offset, page, MS_SYNC) == -1)
-                fail("msync(MS_SYNC)");
-            puts("msync(MS_SYNC) succeeded");
-            if (sync_fd) {
-                if (fsync(fd) == -1)
-                    fail("fsync");
-                puts("fsync succeeded");
-            }
+            sync_page(fd, (char *)mapping + offset, page, sync_fd);
+            verify(read_byte(fd, (off_t)offset), 'B');
+            puts("after explicit sync: pread=B");
         }
     }
 

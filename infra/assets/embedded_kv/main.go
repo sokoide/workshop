@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -18,7 +19,7 @@ type config struct {
 	engine, order, out        string
 	keys, rounds, batch, size int
 	seed                      int64
-	auto                      bool
+	auto, summary             bool
 }
 
 func parse(args []string, diagnostics io.Writer) (config, error) {
@@ -33,6 +34,7 @@ func parse(args []string, diagnostics io.Writer) (config, error) {
 	f.IntVar(&c.batch, "batch", 128, "writes per sync commit")
 	f.IntVar(&c.size, "value-bytes", 256, "size of every value, excluding the key")
 	f.Int64Var(&c.seed, "seed", 42, "seed for values and operation order")
+	f.BoolVar(&c.summary, "summary", false, "show only write, maintenance and verification phases")
 	f.BoolVar(&c.auto, "auto-compact", false, "enable Pebble background compaction (off for controlled runs)")
 	if err := f.Parse(args); err != nil {
 		return c, err
@@ -85,23 +87,6 @@ func records(c config, keys [][]byte, generation int) []record {
 		out[i] = record{key, buf[i*c.size : (i+1)*c.size : (i+1)*c.size]}
 	}
 	return out
-}
-
-func writeBatches(db engine, data []record, order []int, batchSize int) error {
-	batch := make([]record, 0, batchSize)
-	for _, i := range order {
-		batch = append(batch, data[i])
-		if len(batch) == batchSize {
-			if err := db.write(batch); err != nil {
-				return err
-			}
-			batch = batch[:0]
-		}
-	}
-	if len(batch) > 0 {
-		return db.write(batch)
-	}
-	return nil
 }
 
 func points(db engine, data []record, order []int) error {
@@ -198,14 +183,24 @@ func runEngine(c config, name, dir string, out io.Writer) (err error) {
 	}
 	liveBytes := int64(c.keys) * int64(c.size+len(keys[0]))
 
+	commits := 0
 	phase := func(label string, ops int, fn func() error) error {
+		commits = 0
 		start := time.Now()
 		if err := fn(); err != nil {
 			return fmt.Errorf("%s: %w", label, err)
 		}
 		dur := time.Since(start)
+		if c.summary && commits == 0 && label != "compact" && label != "verify-reopen" {
+			return nil
+		}
 		layout, err := db.layout()
 		if err != nil {
+			return err
+		}
+		if c.summary {
+			_, err = fmt.Fprintf(out, "%-7s %-14s %6d %7d %10d %10d %9.3f\n",
+				name, label, ops, commits, liveBytes, layout.total, dur.Seconds()*1000)
 			return err
 		}
 		l0 := "-"
@@ -218,9 +213,24 @@ func runEngine(c config, name, dir string, out io.Writer) (err error) {
 		return err
 	}
 
+	// Each successful write commits one chunk, including a short last chunk.
+	writeBatches := func(data []record, order []int) error {
+		batch := make([]record, c.batch)
+		for chunk := range slices.Chunk(order, c.batch) {
+			for i, index := range chunk {
+				batch[i] = data[index]
+			}
+			if err := db.write(batch[:len(chunk)]); err != nil {
+				return err
+			}
+			commits++
+		}
+		return nil
+	}
+
 	data := records(c, keys, 0)
 	if err := phase("load", c.keys, func() error {
-		return writeBatches(db, data, loadOrder, c.batch)
+		return writeBatches(data, loadOrder)
 	}); err != nil {
 		return err
 	}
@@ -233,7 +243,7 @@ func runEngine(c config, name, dir string, out io.Writer) (err error) {
 		data = records(c, keys, round)
 		order := permutation(c.keys, c.seed^int64(round)*53609)
 		if err := phase(fmt.Sprintf("overwrite-%d", round), c.keys, func() error {
-			return writeBatches(db, data, order, c.batch)
+			return writeBatches(data, order)
 		}); err != nil {
 			return err
 		}
@@ -258,8 +268,9 @@ func runEngine(c config, name, dir string, out io.Writer) (err error) {
 		dels[i].key = data[2*i+1].key
 	}
 	liveBytes = int64((c.keys+1)/2) * int64(c.size+len(keys[0]))
+	deleteOrder := permutation(len(dels), c.seed^222)
 	if err := phase("delete-half", len(dels), func() error {
-		return writeBatches(db, dels, permutation(len(dels), c.seed^222), c.batch)
+		return writeBatches(dels, deleteOrder)
 	}); err != nil {
 		return err
 	}
@@ -355,7 +366,11 @@ func run(args []string, out, diagnostics io.Writer) (err error) {
 	}
 	fmt.Fprintf(out, "# dir=%s host=%s/%s go=%s keys=%d rounds=%d batch=%d value_bytes=%d order=%s seed=%d auto_compact=%t\n",
 		dir, runtime.GOOS, runtime.GOARCH, runtime.Version(), c.keys, c.rounds, c.batch, c.size, c.order, c.seed, c.auto)
-	fmt.Fprintln(out, "engine\tphase\tops\tms\tlive_bytes\tdisk_bytes\twal_bytes\tsst_bytes\taux_bytes\tl0_files")
+	if c.summary {
+		fmt.Fprintln(out, "engine  phase             ops commits live_bytes disk_bytes        ms")
+	} else {
+		fmt.Fprintln(out, "engine\tphase\tops\tms\tlive_bytes\tdisk_bytes\twal_bytes\tsst_bytes\taux_bytes\tl0_files")
+	}
 	for _, name := range []string{"pebble", "bbolt"} {
 		if c.engine != "both" && c.engine != name {
 			continue

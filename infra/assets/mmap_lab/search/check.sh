@@ -22,6 +22,11 @@ expect_failure() {
 "$bin" generate "$tmp/fresh" 64
 "$bin" get "$tmp/fresh" 42 >"$tmp/mmap"
 "$bin" get "$tmp/fresh" 42 pread >"$tmp/pread"
+for result in "$tmp/mmap" "$tmp/pread"; do
+    grep -q '^index_entry=42 slot=49 record_bytes=4096$' "$result"
+done
+grep -q 'mapped_virtual_bytes=262144$' "$tmp/mmap"
+grep -q 'mapped_virtual_bytes=0$' "$tmp/pread"
 grep '^found key=42 offset=[0-9][0-9]* value=artifact-00000042$' "$tmp/mmap"
 grep '^found ' "$tmp/mmap" >"$tmp/mapped-found"
 grep '^found ' "$tmp/pread" >"$tmp/pread-found"

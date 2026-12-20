@@ -28,61 +28,79 @@ flowchart LR
 
 ## Steps
 
-### STEP 1: Predict where deleted bytes go
+### STEP 1: Evict four of eight entries
 
-On paper, write three operations on one key `K`: `A → B → delete`. Imagine a reader that started before the update to `B` and is still running.
-
-| Operation                  | Pebble: LSM-tree                                                                                                                   | bbolt: Copy-on-Write B+ tree                                                                                              |
-| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| Commit `A → B`             | Record the change in the WAL and make it visible in an in-memory sorted structure (MemTable). Flushing builds an immutable SSTable | Write a new leaf page and the required ancestor pages. Publish the new root in the commit's metadata page                 |
-| Delete `K`                 | A tombstone hides the old value. Compaction can discard obsolete versions when safe                                                | The key is missing from the new tree. Old pages become candidates for reuse after readers that can refer to them are gone |
-| An old reader asks for `K` | It reads the version visible at its snapshot sequence. Compaction cannot drop a version still required                             | It follows the root from when its transaction began. A concurrent write does not overwrite those pages                    |
-
-**A flush is not compaction.** Flushing writes a MemTable to an SSTable; compaction reads existing tables, resolves versions and tombstones, and writes new tables. A normal bbolt update does not copy the entire file: it copies changed pages and shares unchanged branches. Unlike an engine with a separate write-ahead log, bbolt commits by writing pages and its metadata page.
-
-### ✅ Checkpoint
-
-- [ ] Explain why the latest reader cannot find the key but the old reader can still get `A`.
-- [ ] Predict whether the filesystem-reported file length has decreased at this point in either engine.
-
-### STEP 2: Measure writes, hits, misses, and range reads on the same workload
+Start with a tiny cache. How many commits do eight inserts need if each batch holds three entries?
 
 ```sh
 cd infra/assets/embedded_kv
 go test ./...
-go run . -engine both -keys 12000 -rounds 3 -batch 128 -value-bytes 256
-# Expected output: both engines report writes, reads, deletion, and maintenance; verification passes
+go run . -summary -keys 8 -rounds 1 -batch 3
 ```
 
-Keys and values are generated from a fixed seed. Each overwrite round updates the same key set with new values. Reads distinguish existing keys, absent keys, and short ranges. Pebble commits with its WAL enabled and sync requested; bbolt commits through write transactions without skipping sync. Both commit groups of `-batch` operations and neither uses value compression for the comparison. A read phase uses a snapshot, so this does not measure opening a new read transaction per key.
+Find these columns for both engines. `-summary` still runs the reads and checks. `ops` counts operations. `commits` counts successful application write batches, excluding internal maintenance transactions and OS sync calls.
 
-| What to look at       | How to interpret it                                                                                                                                                                                       |
-| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Write elapsed time    | Compare time through the synchronous commit boundary; also look at time spent on Pebble flushing and later compaction separately                                                                          |
-| Point hits and misses | An LSM-tree favors newer versions and may have to consider memory and more than one sorted table. Bloom filters can eliminate candidates for an absent key; they do not eliminate the need to merge scans |
-| Short ranges          | An LSM-tree may merge several sorted streams. bbolt advances an ordered cursor in one snapshot. Both benefit from the OS page cache                                                                       |
+```text
+phase            ops commits live_bytes
+load               8       3       2152
+overwrite-1        8       3       2152
+delete-half        4       2       1076
+compact            0       0       1076
+verify-reopen      4       0       1076
+```
 
-The lab defaults to disabling Pebble's automatic compaction so overlapping tables are easier to observe. Run a separate test with `-auto-compact` to compare behavior closer to normal operation. These reads follow writes in the same process: this is not a cold-cache or random SSD read test.
+1. `load` commits 3 + 3 + 2 entries. Each key such as `item/00000000` takes 13 bytes and each value takes 256. Logical size is `8 × (13 + 256) = 2152` bytes.
+2. `overwrite-1` replaces each value with one of the same length. `delete-half` removes odd IDs.
+3. `compact` reorganizes storage. `verify-reopen` reopens the database and checks IDs 0, 2, 4, 6 and their latest values in order. A mismatch stops the program.
 
-`ops` is the operation count; `ms` is total milliseconds for the phase. For a range lookup, `ops` counts seeks, not rows returned. `point-miss` probes outside the key range, an easy miss. `probe-miss-before/after` probes **keys that were actually deleted**, in the same order; don't equate those two kinds of miss.
+In [main.go](assets/embedded_kv/main.go), `writeBatches` splits the array of record indices (`order`) and passes just two entries in the last batch.
 
-In one macOS arm64 / Go 1.27.5 run, Pebble / bbolt took **470 / 865 ms** for `load`, **86 / 10 ms** for `point-hit`, and **6.8 / 0.46 ms** for `short-range`. This is one observation, not a ranking: OS caches, engine order, data size, key distribution, and batch boundaries can change it. Use `-engine pebble` or `-engine bbolt` to run one engine independently.
+```go
+for chunk := range slices.Chunk(order, c.batch) {
+    for i, index := range chunk {
+        batch[i] = data[index]
+    }
+    if err := db.write(batch[:len(chunk)]); err != nil {
+        return err
+    }
+    commits++
+}
+```
+
+In [engines.go](assets/embedded_kv/engines.go), a `nil` value means delete. Pebble groups `Set` / `Delete` calls with `batch.Commit(pebble.Sync)`. bbolt runs `Put` / `Delete` inside `db.Update` and commits when the callback succeeds.
 
 ### ✅ Checkpoint
 
-- [ ] Compare the hit, miss, and range rows. Explain differences in terms of which pages or tables can be candidates.
-- [ ] If one write phase appears faster, check the subsequent flush and maintenance work before drawing a conclusion.
+- [ ] Rerun with `-keys 9`. Five even IDs survive, so the final `live_bytes` is 1345. Did `disk_bytes` fall in proportion?
 
-### STEP 3: Delete half and compare logical size with file length
+### STEP 2: Will the old reader see A or B?
 
-In the Step 2 output, compare the rows before deletion, after deleting half, and after `compact`.
+Start a bbolt read right after writing A. Keep it open while a separate transaction writes B to the same key.
 
-- `live_bytes` is the logical size of current keys and values. Deleting half reduces it. `disk_bytes` is file length as reported by the OS, not physical allocation (compare `du -sk`), peak usage during work, or total bytes written.
-- For Pebble, inspect `wal_bytes` and `sst_bytes`. Tombstones and older versions may coexist after deletion, and flushing can add tables. Compaction rewrites tables, old and new files can coexist temporarily, and the directory is not guaranteed to shrink immediately.
-- bbolt can reuse freed pages inside the original file, but deletion does not normally truncate it. The lab's `compact` step **copies live data to a new bbolt file**. Distinguish the new file's length from the sum while both files are still present.
-- `disk_bytes / live_bytes` estimates space amplification at this point. **Write amplification** is physical bytes written divided by logical bytes written by the application; final file length cannot tell you that. **Read amplification** is work such as pages, blocks, or runs examined per logical read, not elapsed time itself.
+```sh
+go run ./cmd/pagepin
+# Output: old reader sees A; new reader sees B after the same overwrite
+```
 
-File lengths from the same run, in MiB (1 MiB = 1,048,576 bytes). Look for the changes between rows rather than expecting the same exact values.
+In [pagepin](assets/embedded_kv/cmd/pagepin/main.go), `db.Begin(false)` returns a read-only transaction. This snapshot sees the tree as it stood when the read began.
+
+- At `snapshot held`, the old root leads to A and the new root to B. bbolt writes the changed leaf and necessary ancestors to new pages, then publishes a new root in a metadata page. This is **copy-on-write**.
+- `snapshot.Rollback()` ends the read. B remains committed. After the next small write, compare pages waiting for reuse (`pending_pages`) with reusable ones (`free_pages`).
+
+### ✅ Checkpoint
+
+- [ ] On one Mac pending pages went from 21 to 2 and free pages from 0 to 19. Counts vary. This experiment reserves a 16 MiB mapping so the writer can proceed without waiting to remap. Compare file lengths in the next step.
+
+### STEP 3: Compare file lengths before and after evicting half of 12,000 entries
+
+```sh
+lab=$(mktemp -d)
+go run . -out "$lab/db"
+du -sk "$lab/db"/*
+# Output: bbolt-compacted.db, bbolt.db, pebble
+```
+
+Omit `-summary` to display reads and flushes as well. Defaults use seed 42, sorted inserts, three shuffled overwrite passes and batches of 128 with synchronous commits. Values are uncompressed. Here is one run on macOS arm64 with Go 1.27.5 (MiB).
 
 | Phase                                    | Logical size | Pebble file length (L0 files) |                     bbolt file length |
 | ---------------------------------------- | -----------: | ----------------------------: | ------------------------------------: |
@@ -91,58 +109,46 @@ File lengths from the same run, in MiB (1 MiB = 1,048,576 bytes). Look for the c
 | After deleting half (and flush)          |         1.54 |                     22.90 (9) |                                 16.00 |
 | `verify-reopen` after maintenance        |         1.54 |                      1.57 (0) | New file 2.00; original 16.00 remains |
 
-For Pebble, `l0_files` counts tables in the top level, not files touched by every read. Immediately after `compact`, obsolete SSTables may still be awaiting deletion and reusable WAL files can remain. Consult `verify-reopen` for a later file-length reading, but WAL recycling and cleanup can vary even after reopen. For table-only reclamation, check `sst_bytes` (12.64 MiB after deletion → 1.57 MiB after maintenance here). Its timing includes reopening and scanning all live rows, so don't compare it with lookup times. For the before/after read comparison, use `probe-hit-before/after` and `probe-miss-before/after`, which repeat the identical key sequences.
-
-To inspect the files yourself, explicitly keep the output. `du` reports allocated space and need not match the reported file lengths.
-
-```sh
-lab=$(mktemp -d)
-go run . -out "$lab/db"
-du -sk "$lab/db"/*
-# Expected output: allocated blocks for pebble, bbolt.db, and bbolt-compacted.db
-# Delete only this scratch lab directory after inspecting it.
-rm -r "$lab"
-```
-
-If you have time, observe a long-lived bbolt read separately.
-
-```sh
-go run ./cmd/pagepin
-# Expected output: the old reader sees the value before the overwrite; a later write after closing it makes pages reusable
-```
-
-(Page counts vary. The demo preallocates mmap headroom so the writer can progress with an open reader; do not use its file length as a capacity benchmark.)
+- **Pebble** records updates in a log (WAL) and an in-memory table (MemTable). `flush-*` writes a sorted file (SSTable). A tombstone hides an old value, so deletion can add a table. `compact` reorganizes tables while retaining versions needed by snapshots. Automatic compaction defaults to off in this lab.
+- **bbolt** can reuse space inside `bbolt.db`. Here `compact` copies live entries into `bbolt-compacted.db`. Subsequent `disk_bytes` measures only the new file. With the original 16 MiB still present, both files total 18 MiB in this example.
+- `disk_bytes` sums file lengths. `du -sk` reports allocated space in KiB. Pebble breaks lengths down into `wal_bytes`, `sst_bytes` and other `aux_bytes`. File retirement and WAL reuse affect these numbers. `l0_files` counts tables at the first level.
 
 ### ✅ Checkpoint
 
-- [ ] Separately decide whether deleted keys are invisible and whether file lengths have dropped.
-- [ ] Explain why both approaches can need some spare disk space during maintenance.
+- [ ] Compare Pebble’s `flush-delete` with `verify-reopen`. Here `sst_bytes` went from 12.64 to 1.57 MiB while 6,000 keys stayed live.
+- [ ] `disk_bytes / live_bytes` estimates space amplification. Write amplification requires cumulative bytes written. Read amplification requires work counts such as pages examined. File lengths and timings alone cannot give either.
 
-### STEP 4: Change one workload variable and rerun
+### STEP 4: Compare two kinds of miss
+
+Read `ms` (total milliseconds including validation) alongside `ops` in the same output. Each read phase uses a single snapshot.
+
+| Row                        | Work                                                                     |
+| -------------------------- | ------------------------------------------------------------------------ |
+| `point-hit` / `point-miss` | 12,000 existing keys and 12,000 never-inserted keys outside the range    |
+| `short-range`              | Up to 16 rows from each of 256 starts. `ops` counts starts               |
+| `probe-hit-before/after`   | Same 6,000 surviving keys in the same order before and after maintenance |
+| `probe-miss-before/after`  | Same 6,000 deleted keys in the same order before and after maintenance   |
+
+For range reads Pebble may merge results from several tables. bbolt seeks to the start in its tree and advances a cursor. Both run in the same process right after writes.
+
+In this run Pebble took 168.5 then 36.9 ms for the deleted keys. Before compaction several tables may be candidates. Bloom filters can rule some out. Cache effects also matter, so the timings cannot isolate compaction’s contribution. `verify-reopen` includes opening the database and checking every survivor.
+
+Change only the batch size next. Syncing each write can take a while.
 
 ```sh
-go run . -engine both -keys 1500 -rounds 1 -batch 1
-go run . -engine both -keys 1500 -rounds 1 -batch 128
-# Expected output: same keys and values, substantially different numbers of synchronous commits
-go run . -engine both -keys 12000 -rounds 3 -batch 128 -order sorted
-go run . -engine both -keys 12000 -rounds 3 -batch 128 -order random
-# Expected output: only the initial load order changes; the overwrite workloads are the same
+go run . -summary -keys 1500 -rounds 1 -batch 128
+go run . -summary -keys 1500 -rounds 1 -batch 1
+# Output: load commits = 12, then 1500
 ```
-
-A larger batch reduces synchronous commits but also changes the application's unit of atomicity. For ascending inserts bbolt often keeps touching the same leaf, while random keys can spread a batch across pages. For Pebble, insertion order, overlap, and the timing of flushes and compactions can matter too. Repeat each condition a few times: compare medians and variation rather than ranking engines from one Mac and one workload.
 
 ### ✅ Checkpoint
 
-- [ ] Which matters in your application: syncing a single write, grouped writes, or short range scans? Pick one measured row that matches.
-- [ ] Separate the engine effects from the effects of batching, caching, compression, and background work.
+- [ ] Larger batches change the unit of atomicity too. Check `flush-*` and `compact` in the full output alongside `load`.
+- [ ] Compare Step 3 defaults with `go run . -order random` to vary initial insertion order alone, or `go run . -auto-compact` to enable Pebble background compaction. Repeat each condition and compare medians and spread.
 
 ## What you learned
 
-- Pebble accepts writes in a log and memory and later reorganizes immutable tables. bbolt uses Copy-on-Write pages and only reuses old pages once they are no longer needed by snapshots.
-- Overwrites, missing-key lookups, short ranges, and reclaiming space after deletion call for different measurements.
-- If ordered reads and simple single-file operation matter most, try bbolt; for heavy updates, try Pebble if you can budget its flush and compaction work. Measure with your data and commit requirements.
-- Revisit [Tiny Persistent KV](../software/tiny_kv_en.md) and compare what should be committed after a crash in each design.
-- The separate [mmap lab](mmap_en.md) demonstrates page caching and the file mappings used by engines such as bbolt.
+Identical query results can hide differences in how engines retain old versions and reuse space. In the [mmap lab](mmap_en.md), trace a lookup down to the file bytes.
 
 ## Troubleshooting
 
@@ -155,7 +161,12 @@ A larger batch reduces synchronous commits but also changes the application's un
 
 ## Cleanup
 
-Without `-out`, lab data is removed automatically. If you kept it with `-out`, verify the printed path is the lab-only directory before deleting it. There is no server to stop.
+Remove only the temporary directory from Step 3. Runs without `-out` clean up automatically.
+
+```sh
+rm -r "${lab:?}/db"
+rmdir "$lab"
+```
 
 ## References
 

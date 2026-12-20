@@ -172,6 +172,20 @@ static uint64_t file_size(int fd, uint64_t max)
     return (uint64_t)st.st_size;
 }
 
+/* Return the first entry whose ID is at least key, or count at the end. */
+static size_t lower_bound(const unsigned char *index, size_t count, uint64_t key)
+{
+    size_t lo = 0, hi = count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (get_u64(index + mid * ENTRY) < key)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
 static int lookup(const char *directory, uint64_t key, bool use_mmap)
 {
     int dir = open(directory, O_RDONLY | O_DIRECTORY);
@@ -203,14 +217,7 @@ static int lookup(const char *directory, uint64_t key, bool use_mmap)
     if (count != data_size / RECORD)
         fail("index and data record counts differ");
 
-    size_t lo = 0, hi = count;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (get_u64(index + mid * ENTRY) < key)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
+    size_t lo = lower_bound(index, count, key);
     if (lo == count || get_u64(index + lo * ENTRY) != key) {
         printf("not found: key=%" PRIu64 "\n", key);
         free(index);
@@ -238,6 +245,8 @@ static int lookup(const char *directory, uint64_t key, bool use_mmap)
            " mapped_virtual_bytes=%" PRIu64 "\n",
            use_mmap ? "mmap" : "pread", index_size, data_size,
            use_mmap ? data_size : UINT64_C(0));
+    printf("index_entry=%zu slot=%" PRIu64 " record_bytes=%d\n",
+           lo, offset / RECORD, RECORD);
     printf("found key=%" PRIu64 " offset=%" PRIu64 " value=%s\n",
            key, offset, (const char *)record + 8);
     if (use_mmap && munmap(mapping, (size_t)data_size) != 0)

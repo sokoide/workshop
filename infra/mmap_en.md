@@ -1,4 +1,4 @@
-# mmap Lab: Search Large Data with Only the Index Loaded into Your Heap
+# mmap lab: Find where ID 42 lives
 
 > **⏱️ Estimated Time**: About 40 minutes (5 to set up, 35 for the lab)
 > **🎯 Level**: Intermediate
@@ -8,7 +8,7 @@
 
 ## Goal
 
-Search a build-artifact catalog without loading every record into RAM. First, binary-search an in-memory index for an ID and use its file offset to access the data. Next, use a separate small file to distinguish **visibility, writeback, and memory reclamation**.
+Find ID 42 in a 64 MiB build artifact catalog using a 256 KiB index. Read the same location with `mmap` and `pread`. Then change one byte in a separate file and see what survives reopening.
 
 ```mermaid
 flowchart LR
@@ -26,105 +26,139 @@ flowchart LR
 
 ## Steps
 
-### STEP 1: Separate the index and data, then fetch one ID
+### STEP 1: Does ID 42 live in slot 42?
 
-Start at the repository root. Record order in the data file is not ID order.
+Keep the same terminal throughout. The index is sorted by ID. A fixed seed shuffles the data file. All positions start at zero.
 
 ```sh
-make -C infra/assets/mmap_lab/search
 cd infra/assets/mmap_lab/search
+make
 lab=$(mktemp -d)
 ./build/mmap_index generate "$lab/data"
 ./build/mmap_index get "$lab/data" 42 mmap
-# Expected output: 64 MiB of data, a 256 KiB index, and the record for ID 42
+# Output:
+# mode=mmap index_heap_bytes=262144 data_file_bytes=67108864 mapped_virtual_bytes=67108864
+# index_entry=42 slot=11867 record_bytes=4096
+# found key=42 offset=48607232 value=artifact-00000042
 ```
 
-Open the [complete search source](assets/mmap_lab/search/mmap_index.c). Each index entry is 16 bytes: a little-endian 64-bit ID and a 64-bit file offset. The program reads those entries into RAM once and can binary-search them because they are in ID order. Records are 4,096 bytes, and the index stores the **byte offset within the data file**. After checking that the offset and size fit, the program reads the first 64 bytes of the record at `mapped_base + offset`. The 4,096-byte record size is independent of OS page size. Each command invocation loads and validates all N index entries before the O(log N) lookup; a long-lived service can validate the index once and reuse it.
+Follow `lookup` in [mmap_index.c](assets/mmap_lab/search/mmap_index.c) in execution order.
 
-Mapping 64 MiB reserves **64 MiB of virtual address space**, not necessarily 64 MiB of physical RAM. Touching a page makes its bytes available; this may not require storage I/O if the page is already cached, and read-ahead can bring neighboring pages in. “Only the index is loaded into memory” means **the application does not copy the complete file into a separate heap buffer**; it does not mean file pages never occupy physical RAM.
+1. `pread_all` loads `index.bin` into the heap. Each entry contains an 8-byte ID and an 8-byte file offset. Both fields are little-endian. That gives `16384 × 16 = 262144` bytes.
+2. Check every entry for ascending IDs and valid offsets. `lower_bound` uses binary search to find the first ID at least as large as the target. The caller checks equality. Each invocation spends O(N) preparing the index and O(log N) searching it.
+3. Index entry 42 gives a byte offset from the start of `records.bin`. Divide by the record length to get the physical slot, `48607232 ÷ 4096 = 11867`.
+
+**Check it yourself.** Skip the 8-byte ID and display the next 17 bytes. In `od`, `-j` skips bytes, `-N` limits the length and `-tc` displays characters.
+
+```sh
+od -An -tc -j $((48607232 + 8)) -N 17 "$lab/data/records.bin"
+# Output: a r t i f a c t - 0 0 0 0 0 0 4 2
+```
 
 ### ✅ Checkpoint
 
-- [ ] Distinguish physical record order from the index's ID order. Look up an offset instead of deriving it from the ID.
-- [ ] Explain whether the mapping immediately needs 64 MiB of address space or 64 MiB of physical RAM.
+- [ ] Look up `43` and substitute its `offset` in the `od` command. Do the last two characters read `4 3`?
 
-### STEP 2: Read the same offset with pread
+### STEP 2: Read through a pointer or into a buffer
+
+Look up 42 again. Which will change, `mapped_virtual_bytes` or the `found` line?
 
 ```sh
 ./build/mmap_index get "$lab/data" 42 pread
-# Expected output: the same ID 42 record as with mmap
+# Output: ... mapped_virtual_bytes=0
+# found key=42 offset=48607232 value=artifact-00000042
+./build/mmap_index get "$lab/data" 16384 mmap || printf 'exit=%s\n' "$?"
+# Output: not found: key=16384
+# exit=2
 make check
-# Expected output: matches between methods; missing ID and invalid index bounds rejected
+# Output: mmap index checks passed
 ```
 
-`pread` also reads one record at a given file offset. Ordinary buffered I/O and file mappings can both use the OS page cache, but the interface differs:
+IDs run from 0 to 16383, so the missing ID needs only an index search. Here are the two paths for a hit. `data` is the open data file descriptor and `offset` is the validated byte position.
 
-| Method | What your app does                       | Trade-off                                                                                     |
-| ------ | ---------------------------------------- | --------------------------------------------------------------------------------------------- |
-| mmap   | Access bytes at a virtual address        | An access can fault. If the file is extremely large, consider page-aligned windows            |
-| pread  | Specify an offset and read into a buffer | Handle short reads or errors explicitly; no need to reserve address space for the entire file |
+```c
+mapping = mmap(NULL, (size_t)data_size, PROT_READ, MAP_PRIVATE, data, 0);
+if (mapping == MAP_FAILED)
+    sys_fail("mmap");
+record = (const unsigned char *)mapping + (size_t)offset;
+```
 
-Use a mapped pointer only while its mapping is valid. Validate bounds, including possible integer overflow, before adding a record length to an offset. Do not let another process truncate a file while readers still use its mapping: an access to a page beyond the new end can cause `SIGBUS`. This lab does not try truncation. A practical update design leaves a generation immutable while readers use it, creates a new file, then switches readers to the new generation.
+`NULL` lets the OS choose the starting address. Map `data_size` bytes read-only from file position 0. The return value is the base address. Casting to a byte pointer lets us add the offset in bytes. The 64 MiB describes virtual space. Pages can enter RAM on access or through read-ahead.
+
+```c
+unsigned char buffer[HEADER];
+pread_all(data, buffer, sizeof buffer, (off_t)offset);
+record = buffer;
+```
+
+`HEADER` is 64 bytes. `pread_all` advances by the number of bytes returned by `pread` and retries short reads until it has 64 bytes. Both paths check the ID and string terminator. Both can benefit from the OS page cache.
 
 ### ✅ Checkpoint
 
-- [ ] Both methods returned the same data. Explain why a couple of timings cannot establish which one is always faster.
-- [ ] What if the index grows too big for RAM? For example, keep a top-level index resident and read lower levels through mapped pages or explicit reads.
+- [ ] With `mapped_virtual_bytes=0` the index still occupies 256 KiB of heap.
+- [ ] Rejecting `offset > data_size - RECORD` avoids overflow in addition. Keep the file intact while readers use it. Truncation after validation can cause `SIGBUS` on access beyond the new end.
 
-### STEP 3: Compare read-only, private, and shared mappings
+### STEP 3: Change one byte. Will A or B survive?
 
-Return to the repository root and run the separate write experiment.
+The separate [lifetime.c](assets/mmap_lab/lifetime/lifetime.c) creates a fresh 16 MiB file each time and writes `A` at the start of its middle page. Both `private` and `shared` perform the same assignment.
+
+```c
+volatile char *bytes = mapping;
+bytes[offset] = 'B';
+const char mapped = bytes[offset];
+const char file = read_byte(fd, (off_t)offset);
+```
+
+`volatile` keeps the memory accesses in the compiled program. `read_byte` calls `pread` for one byte on the same file descriptor. Both modes allow writes to the mapping with `PROT_READ | PROT_WRITE`.
 
 ```sh
-cd ../../../..
-make -C infra/assets/mmap_lab/lifetime
-./infra/assets/mmap_lab/lifetime/build/lifetime read
-./infra/assets/mmap_lab/lifetime/build/lifetime private
-./infra/assets/mmap_lab/lifetime/build/lifetime shared --fsync
-# Expected output: residency observations; private mapped=B, pread=A; shared mapped=B, pread=B
+cd ../lifetime
+make
+./build/lifetime private
+./build/lifetime shared
 ```
 
-| Mapping                      | Reading                                                                | Writing                                                                                                       |
-| ---------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `PROT_READ`                  | Brings file pages in as needed. Reading alone does not make them dirty | No write permission. The lab does not attempt an invalid write                                                |
-| `MAP_PRIVATE` + `PROT_WRITE` | Starts from the file's contents                                        | The modified page is private (Copy-on-Write). It is not written back to the original file                     |
-| `MAP_SHARED` + `PROT_WRITE`  | Reads the file-backed pages                                            | Changes update the file-backed cache and can be visible to normal reads. Visibility does not prove durability |
+| Mode          | mapped after store | pread before sync | After reopening |
+| ------------- | ------------------ | ----------------- | --------------- |
+| `MAP_PRIVATE` | B                  | A                 | A               |
+| `MAP_SHARED`  | B                  | B                 | B               |
 
-The [complete lifecycle program](assets/mmap_lab/lifetime/lifetime.c) creates a fresh 16 MiB file on each run and initializes a single byte to A. One read-only run on macOS arm64 (16 KiB pages) reported 1/1024 pages before touching and 3/1024 afterwards. Those are observations, not expected fixed counts. `make -C infra/assets/mmap_lab/lifetime test` checks what the reads return, not residency counts.
-
-A normal read through a separate descriptor can see a shared change **because it uses the same page cache**. A private change instead stays private; a changed memory value does not mean the file was saved. Concurrent readers and writers of data structures also need a protocol for coordination, such as locks and a well-defined publication order.
+A private write creates a private copy of the modified page. A shared write updates the file-backed page. The cache can expose B even before explicit sync.
 
 ### ✅ Checkpoint
 
-- [ ] The private mapping showed a modified value but rereading the file gave the original.
-- [ ] Explain why reading a shared change before `msync` does not show it reached durable storage.
+- [ ] Private mode can write B even with `open(path, O_RDONLY)` because it changes a private page. Shared writes require a writable descriptor.
 
-### STEP 4: Separate writeback from physical memory reclamation
+### STEP 4: Separate sync from memory reclamation
 
-Use the same output to inspect the stages before and after `msync` and unmapping. These are separate boundaries. Access permissions (`PROT_READ` / `PROT_WRITE`) and sharing (`MAP_SHARED` / `MAP_PRIVATE`) are separate choices:
+```sh
+./build/lifetime shared --fsync
+# Output: msync(MS_SYNC) succeeded
+# fsync succeeded
+# after explicit sync: pread=B
+./build/lifetime read
+make test
+```
 
-| Question                    | When it happens                                                                                                                                                                                                                                               |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Shared writeback**        | The OS writes dirty pages back in the background. Dirty volume, age, and memory pressure can affect the timing; it is implementation- and configuration-dependent, not a promised number of seconds                                                           |
-| **An explicit sync point**  | Wait for `msync(MS_SYNC)` on the mapped range to complete or report an error. Start at a page-aligned address. File creation, size changes, or renames can require additional durability steps such as `fsync` and directory synchronization on the target OS |
-| **Reclaim physical memory** | Under pressure, the OS can automatically reclaim clean file-backed pages even if the mapping still exists. Access can bring a page in again. Dirty file-backed pages generally need writeback before they can be reclaimed without losing changes             |
-| **Remove a mapping**        | `munmap` removes the address range from the process. It does not force the OS to discard the file cache, and it is not a durability flush. Closing the file descriptor alone does not remove an existing mapping                                              |
+1. `shared` always calls `msync(address, page, MS_SYNC)` to wait for the changed page to sync. The address is page-aligned. `--fsync` adds a subsequent file sync via `fsync(fd)`. Either error stops the program.
+2. `munmap` invalidates the pointer. Closing the descriptor alone leaves the mapping in place. Reopening can still read cached data, so this does not test power-loss recovery.
+3. `read` touches the first, middle and last pages read-only. `mincore` samples resident pages before and after. Writing A during initialization can put the middle page in memory before the first sample.
 
-A page made private by writing to `MAP_PRIVATE` is not written back to the original file. Its changes are discarded when the process removes the mapping. Clean file pages used for reading, however, can remain in the OS cache afterwards.
+| Example run  | OS page size | Before → after  |
+| ------------ | ------------ | --------------- |
+| macOS arm64  | 16 KiB       | 1/1024 → 3/1024 |
+| Ubuntu arm64 | 4 KiB        | 1/4096 → 3/4096 |
 
-`mincore` reports residency at a moment in time. Read-ahead, other processes, and memory pressure can change the counts. Do not treat mapping length, process RSS, the kernel file cache, and allocated disk space as interchangeable. The lab neither simulates power loss nor forces cache eviction.
+The OS can reclaim clean pages when needed. Dirty shared pages require writeback. Cached pages can survive `munmap`. A `mincore` sample measures residency at one instant. It gives neither process RSS nor proof of eviction.
 
 ### ✅ Checkpoint
 
-- [ ] Explain the difference among writeback, page reclamation, and `munmap`.
-- [ ] Explain why visibility to another process and persistence across a restart require different guarantees.
+- [ ] Why do two 16 MiB mappings have different page counts? Step 1 records are 4096 bytes on both systems.
+- [ ] `make test` checks the bytes read in all four runs. Read-ahead may change residency counts without failing the test.
 
 ## What you learned
 
-- Binary-search a small in-memory index, then access the large mapped data by offset.
-- Read-only, `MAP_PRIVATE`, and `MAP_SHARED` differ in whether changes reach the backing file.
-- Mapping length is not RSS; the OS can reclaim clean pages automatically.
-- Continue to the [Embedded KV lab](embedded_kv_en.md) to see how bbolt updates data while an older reader remains active.
+The index locates bytes in a file. `mmap` lets you access them through a pointer. Visibility, writeback and page reclamation are separate events. Try the [embedded KV lab](embedded_kv_en.md) to see when bbolt can reuse old pages.
 
 ## Troubleshooting
 
@@ -140,7 +174,8 @@ A page made private by writing to `MAP_PRIVATE` is not written back to the origi
 In the original shell, remove only the scratch directory created for this exercise.
 
 ```sh
-rm -r "$lab"
+rm "${lab:?}/data/index.bin" "$lab/data/records.bin"
+rmdir "$lab/data" "$lab"
 # Expected output: only the lab's generated index and data are removed
 ```
 

@@ -102,3 +102,18 @@ func TestTemporaryOutputIsRemoved(t *testing.T) {
 		t.Fatalf("temporary directory was not removed: %v", err)
 	}
 }
+
+func TestSummaryShowsActualBatchesAndSurvivors(t *testing.T) {
+	var out bytes.Buffer
+	err := run([]string{"-summary", "-keys", "8", "-batch", "3", "-rounds", "1"}, &out, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"pebble", "bbolt"} {
+		for _, want := range []string{"load 8 3 2152", "overwrite-1 8 3 2152", "delete-half 4 2 1076", "verify-reopen 4 0 1076"} {
+			if !strings.Contains(strings.Join(strings.Fields(out.String()), " "), name+" "+want+" ") {
+				t.Fatalf("missing %s %s\n%s", name, want, &out)
+			}
+		}
+	}
+}
