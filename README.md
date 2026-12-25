@@ -24,12 +24,13 @@ workshops are noted inline.
 
 Prepare each exercise from the repository root. Check its prerequisites for tools and privileges. Use at least the version in the asset's go.mod; automatic toolchain download with older Go also requires network access and suitable GOTOOLCHAIN settings.
 
-| Goal                         | Prerequisites and environment                           | First result and path                                                                                                                                                            |
-| ---------------------------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Understand Go design         | Basic Go, Go 1.23+, Python 3, curl; no containers       | Change a greeting app in [WS8](software/clean_arch_ws8_en.md) → [guide](software/clean_arch_en.md) → [WS1](software/clean_arch_ws1_en.md) → [WS2](software/clean_arch_ws2_en.md) |
-| Use external services        | Basic Go, Podman, workshop-specific Go version          | Display a leaderboard in [Redis](infra/cache_en.md) → [RabbitMQ](infra/rabbitmq_en.md) → [idempotency](software/idempotency_en.md)                                               |
-| Use Kubernetes               | Container basics; kind, kubectl, Helm; Linux/macOS/WSL2 | Publish an app through 3 sessions in [basics](infra/kubernetes_basics_en.md) → [operations](infra/kubernetes_operations_en.md)                                                   |
-| Inspect networking internals | Linux, sudo, C compiler, Go; independent advanced path  | Receive frames in [TCP/IP Part 1](infra/tcpip_stack_en.md) → [UDP and integration](infra/tcpip_stack_udp_en.md)                                                                  |
+| Goal                         | Prerequisites and environment                                   | First result and path                                                                                                                                                                                                                                 |
+| ---------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Understand Go design         | Basic Go, Go 1.23+, Python 3, curl; no containers               | Change a greeting app in [WS8](software/clean_arch_ws8_en.md) → [guide](software/clean_arch_en.md) → [WS1](software/clean_arch_ws1_en.md) → [WS2](software/clean_arch_ws2_en.md)                                                                      |
+| Use external services        | Basic Go, Podman, workshop-specific Go version                  | Display a leaderboard in [Redis](infra/cache_en.md) → [RabbitMQ](infra/rabbitmq_en.md) → [idempotency](software/idempotency_en.md)                                                                                                                    |
+| Use Kubernetes               | Container basics; kind, kubectl, Helm; Linux/macOS/WSL2         | Publish an app through 3 sessions in [basics](infra/kubernetes_basics_en.md) → [operations](infra/kubernetes_operations_en.md)                                                                                                                        |
+| Learn information security   | Programming fundamentals, chapter-specific tools; no containers | [Learning map](software/security_roadmap_en.md) → [document API](software/security_app_en.md) → [identity and crypto](infra/security_identity_trust_en.md) → [runtime](infra/security_platform_en.md) → [operations](infra/security_operations_en.md) |
+| Inspect networking internals | Linux, sudo, C compiler, Go; independent advanced path          | Receive frames in [TCP/IP Part 1](infra/tcpip_stack_en.md) → [UDP and integration](infra/tcpip_stack_udp_en.md)                                                                                                                                       |
 
 For software mechanisms rather than application design, start directly with [epoll](software/epoll_en.md) for waiting and resuming on one thread, [succinct structures](software/succinct_en.md) for compact tree representations, or [idempotency](software/idempotency_en.md) for behavior after a failed response.
 
@@ -39,6 +40,19 @@ Prepare BBS WS3–WS7 as separate copies with the [start-state tool](tools/prepa
 
 Each section below is grouped by difficulty and listed in the recommended order
 within its level. For application design, start with WS8 in the Software Architecture Beginner section.
+
+### Information Security (SWE learning path)
+
+This path follows a fictional document service from design through release, operations, and recovery instead of organizing the course around CTF problem types. The existing TLS, OAuth, Web Defense, Supply Chain, and Zero Trust workshops provide optional depth. Each exercise is independent and needs neither external services nor elevated privileges.
+
+- [Learning map and threat model](./software/security_roadmap_en.md) — **Beginner**. Map twelve practical domains to invariants, evidence, and release decisions.
+- [1. Application and API security](./software/security_app_en.md) — **Intermediate**. Input, authentication/authorization, browser boundaries, audit, and regression tests.
+- [2. Identity and cryptographic trust](./infra/security_identity_trust_en.md) — **Intermediate**. IAM, certificate trust rotation, key management, and recovering encrypted data.
+- [3. Network, runtime, and availability](./infra/security_platform_en.md) — **Intermediate**. Connection policies, OS resource limits, retry, and data-retention contracts.
+- [4. Release, operations, and incident response](./infra/security_operations_en.md) — **Intermediate**. Supply chain, evidence, vulnerability management, recovery, and AI agent/third-party governance.
+- [5. Memory safety and native systems](./software/security_systems_en.md) — **Intermediate**. C input boundaries, memory safety, artifacts, and the ABI.
+
+Run `make security-test` at the repository root to execute the five new local test suites together (Go 1.24+, Python 3.10+, a C11 compiler, and make; see each chapter for details). The course separates actual feature tests, contract models, and tabletop exercises; it does not certify a real product's security or standards compliance.
 
 ### Infrastructure
 

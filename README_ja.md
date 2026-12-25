@@ -15,12 +15,13 @@
 
 各教材はリポジトリルートから準備します。必要なツールと権限は教材の前提条件を確認してください。Go は各アセットの `go.mod` に記載したバージョン以上を使います。古い Go の自動ツールチェーン取得に頼る場合は、ネットワーク接続と `GOTOOLCHAIN` 設定も確認します。
 
-| 目的                | 前提と環境                                            | 最初の成果と経路                                                                                                                                                          |
-| ------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Go の設計を理解する | 基本的な Go、Go 1.23+、Python 3、curl。コンテナ不要   | [WS8](software/clean_arch_ws8_ja.md) で挨拶アプリを変更 → [解説](software/clean_arch_ja.md) → [WS1](software/clean_arch_ws1_ja.md) → [WS2](software/clean_arch_ws2_ja.md) |
-| 外部サービスを使う  | 基本的な Go、Podman、各教材の Go 要件                 | [Redis](infra/cache_ja.md) でランキング表示 → [RabbitMQ](infra/rabbitmq_ja.md) → [冪等性](software/idempotency_ja.md)                                                     |
-| Kubernetes を使う   | コンテナの基礎、kind・kubectl・Helm、Linux/macOS/WSL2 | [基礎](infra/kubernetes_basics_ja.md) の 3 セッションでアプリを公開 → [運用](infra/kubernetes_operations_ja.md)                                                           |
-| 通信の内部を調べる  | Linux、sudo、C コンパイラー、Go。上級の独立経路       | [TCP/IP 前編](infra/tcpip_stack_ja.md) でフレーム受信 → [UDP・統合](infra/tcpip_stack_udp_ja.md)                                                                          |
+| 目的                   | 前提と環境                                            | 最初の成果と経路                                                                                                                                                                                                               |
+| ---------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Go の設計を理解する    | 基本的な Go、Go 1.23+、Python 3、curl。コンテナ不要   | [WS8](software/clean_arch_ws8_ja.md) で挨拶アプリを変更 → [解説](software/clean_arch_ja.md) → [WS1](software/clean_arch_ws1_ja.md) → [WS2](software/clean_arch_ws2_ja.md)                                                      |
+| 外部サービスを使う     | 基本的な Go、Podman、各教材の Go 要件                 | [Redis](infra/cache_ja.md) でランキング表示 → [RabbitMQ](infra/rabbitmq_ja.md) → [冪等性](software/idempotency_ja.md)                                                                                                          |
+| Kubernetes を使う      | コンテナの基礎、kind・kubectl・Helm、Linux/macOS/WSL2 | [基礎](infra/kubernetes_basics_ja.md) の 3 セッションでアプリを公開 → [運用](infra/kubernetes_operations_ja.md)                                                                                                                |
+| 情報セキュリティを学ぶ | プログラミング基礎、各章記載のツール。コンテナ不要    | [学習地図](software/security_roadmap_ja.md) → [文書 API](software/security_app_ja.md) → [ID と暗号](infra/security_identity_trust_ja.md) → [実行基盤](infra/security_platform_ja.md) → [運用](infra/security_operations_ja.md) |
+| 通信の内部を調べる     | Linux、sudo、C コンパイラー、Go。上級の独立経路       | [TCP/IP 前編](infra/tcpip_stack_ja.md) でフレーム受信 → [UDP・統合](infra/tcpip_stack_udp_ja.md)                                                                                                                               |
 
 ソフトウェアの仕組みを知りたい場合は、WS8 を経由せず [epoll](software/epoll_ja.md) で 1 スレッドの待機と再開、[Succinct](software/succinct_ja.md) で木の表現、[冪等性](software/idempotency_ja.md) で失敗時の振る舞いをそれぞれ学べます。
 
@@ -29,6 +30,19 @@ BBS の WS3〜WS7 は [開始状態生成ツール](tools/prepare_bbs.py) で別
 ## 内容
 
 各セクションは難易度別に分類し、レベル内では推奨順に並べています。設計を学ぶ場合はソフトウェア・アーキテクチャの初級セクションにある WS8 から始めてください。
+
+### 情報セキュリティ（SWE 向け総合コース）
+
+CTF の問題分類ではなく、架空の文書サービスの設計から配布・運用・復旧までを学ぶコースです。既存の TLS、OAuth、Web 防御、Supply Chain、Zero Trust の教材を必要に応じて併読できます。個々の実習は独立しており、外部サービスや管理者権限を必要としません。
+
+- [学習地図と脅威モデル](./software/security_roadmap_ja.md) — **初級**。12 の実務領域を確認し、不変条件と検証方法、出荷判断を紙上で考える。
+- [1. アプリケーションと API セキュリティ](./software/security_app_ja.md) — **中級**。入力、認証・認可、ブラウザ境界、監査と回帰テスト。
+- [2. ID と暗号による信頼](./infra/security_identity_trust_ja.md) — **中級**。IAM、証明書の信頼切替、鍵管理と暗号データの復元。
+- [3. ネットワーク・実行基盤と可用性](./infra/security_platform_ja.md) — **中級**。通信ポリシー、OS の資源上限、再試行・データ保持の契約。
+- [4. 配布・運用・インシデント対応](./infra/security_operations_ja.md) — **中級**。供給網、証拠評価、脆弱性管理、復旧、AI エージェントと委託先の統制。
+- [5. メモリ安全性とネイティブ実装](./software/security_systems_ja.md) — **中級**。C の入力境界、メモリ安全性、成果物と ABI の観察。
+
+リポジトリルートで `make security-test` を実行すると、5 実習のローカルテストだけをまとめて実行します（Go 1.24+、Python 3.10+、C11 コンパイラー、make が必要。詳細は各章）。実機の機能を利用したテストと仕様モデル・机上演習の範囲を区別しており、実製品の安全性や標準への適合を保証するコースではありません。
 
 ### インフラ関連
 

@@ -28,3 +28,12 @@ check-bbs-states:
 	$(PYTHON) tools/check_bbs_states.py
 
 check: check-docs check-go check-bbs-states
+
+# Offline security curriculum: only synthetic, defensive local exercises.
+.PHONY: security-test
+security-test:
+	$(MAKE) -C software/assets/security_app test
+	$(MAKE) -C infra/assets/security_identity_trust test
+	$(MAKE) -C infra/assets/security_platform test
+	$(MAKE) -C infra/assets/security_operations test
+	$(MAKE) -C software/assets/security_systems test
